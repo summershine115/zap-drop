@@ -1,0 +1,882 @@
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use tempfile::TempDir;
+
+use crate::app::{DropSource, Jobs, WindowGate};
+use crate::engine;
+use crate::model::{
+    CloseBlockedPayload, DeleteEvent, DeletePhase, DeleteSummary, RejectCode, ScanEvent, TargetKind,
+};
+use crate::paths;
+
+#[test]
+fn blocks_system_and_user_top_level_protected_paths() {
+    let mut protected = vec![
+        "/".to_owned(),
+        "/System".to_owned(),
+        "/System/Library".to_owned(),
+        "/System/Library/CoreServices".to_owned(),
+        "/Applications".to_owned(),
+        "/Library".to_owned(),
+        "/Users".to_owned(),
+        "/bin".to_owned(),
+        "/sbin".to_owned(),
+        "/usr".to_owned(),
+        "/etc".to_owned(),
+        "/private/etc".to_owned(),
+        "/tmp".to_owned(),
+        "/private/tmp".to_owned(),
+        "/var".to_owned(),
+        "/Volumes".to_owned(),
+        "/dev".to_owned(),
+        "/Users/someone".to_owned(),
+    ];
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = Path::new(&home);
+        protected.push(h.to_string_lossy().into_owned());
+        for child in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Library",
+            "Pictures",
+            "Movies",
+            "Music",
+            "Public",
+            "Applications",
+            ".Trash",
+        ] {
+            protected.push(h.join(child).to_string_lossy().into_owned());
+        }
+    }
+
+    let result = paths::validate_paths(&protected);
+    assert!(
+        result.accepted.is_empty(),
+        "expected no protected paths accepted, got: {:?}",
+        result.accepted
+    );
+    for rej in &result.rejected {
+        assert_eq!(
+            rej.code,
+            RejectCode::ProtectedPath,
+            "path {} should be PROTECTED_PATH, got {:?}",
+            rej.original_path,
+            rej.code
+        );
+    }
+}
+
+#[test]
+fn rejects_parent_traversal_relative_empty_and_missing_paths() {
+    let inputs = vec![
+        "".to_owned(),
+        "relative/file.txt".to_owned(),
+        "/tmp/foo/../bar".to_owned(),
+        "/tmp/zapdrop-definitely-missing-file-123456789".to_owned(),
+    ];
+    let result = paths::validate_paths(&inputs);
+    assert!(result.accepted.is_empty());
+    assert_eq!(result.rejected.len(), 4);
+    assert_eq!(result.rejected[0].code, RejectCode::InvalidPath);
+    assert_eq!(result.rejected[1].code, RejectCode::InvalidPath);
+    assert_eq!(result.rejected[2].code, RejectCode::InvalidPath);
+    assert_eq!(result.rejected[3].code, RejectCode::NotFound);
+}
+
+#[test]
+fn accepts_symlink_pointing_to_protected_path_without_following() {
+    let dir = TempDir::new().unwrap();
+    let link_path = dir.path().join("link-to-system");
+    symlink("/System", &link_path).unwrap();
+
+    let result = paths::validate_paths(&[link_path.to_string_lossy().into_owned()]);
+    assert_eq!(result.accepted.len(), 1);
+    assert!(result.rejected.is_empty());
+    assert_eq!(result.accepted[0].kind, TargetKind::Symlink);
+    assert_eq!(result.accepted[0].name, "link-to-system");
+}
+
+#[test]
+fn blocks_symlinked_parent_pointing_into_protected_dir() {
+    let dir = TempDir::new().unwrap();
+    let parent_link = dir.path().join("sys-parent");
+    symlink("/System", &parent_link).unwrap();
+    let child = parent_link.join("Library");
+
+    let result = paths::validate_paths(&[child.to_string_lossy().into_owned()]);
+    assert!(result.accepted.is_empty());
+    assert_eq!(result.rejected.len(), 1);
+    assert_eq!(result.rejected[0].code, RejectCode::ProtectedPath);
+}
+
+#[test]
+fn normalizes_dedupes_and_folds_nested_paths() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("folder");
+    let child = parent.join("nested.txt");
+    let sibling = dir.path().join("folder-sibling");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&child, b"hello").unwrap();
+    fs::write(&sibling, b"world").unwrap();
+
+    let p_raw = format!("{}/", parent.to_string_lossy());
+    let p_dup = parent.to_string_lossy().into_owned();
+    let c_raw = child.to_string_lossy().into_owned();
+    let s_raw = sibling.to_string_lossy().into_owned();
+
+    let result = paths::validate_paths(&[c_raw, p_raw, p_dup, s_raw]);
+    assert_eq!(result.accepted.len(), 2);
+    assert_eq!(result.rejected.len(), 2);
+    for rej in &result.rejected {
+        assert_eq!(rej.code, RejectCode::DuplicateOrNested);
+    }
+}
+
+#[test]
+fn deletes_directory_tree_with_hidden_files_and_does_not_follow_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let victim = dir.path().join("victim");
+    let sub = victim.join("sub");
+    let outside = dir.path().join("outside");
+    let outside_file = outside.join("keep.txt");
+
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(&outside_file, b"must survive").unwrap();
+    fs::write(victim.join("root.txt"), b"12345").unwrap();
+    fs::write(victim.join(".hidden"), b"secret").unwrap();
+    fs::write(sub.join("deep.bin"), b"abcdef").unwrap();
+    fs::create_dir(sub.join(".hidden-dir")).unwrap();
+    fs::write(sub.join(".hidden-dir/inner"), b"x").unwrap();
+
+    // Symlink to outside directory AND symlink to outside file
+    symlink(&outside, victim.join("link-to-outside-dir")).unwrap();
+    symlink(&outside_file, victim.join("link-to-outside-file")).unwrap();
+
+    let inspected = vec![paths::inspect_path(victim.to_str().unwrap()).unwrap()];
+    let cancel = AtomicBool::new(false);
+
+    let mut saw_scan = false;
+    let mut saw_files = false;
+    let mut saw_dirs = false;
+    let mut saw_done = false;
+    let mut saw_completed = false;
+
+    let scan = engine::scan_targets("scan-1", &inspected, vec![], &cancel, |_| {});
+    assert!(!scan.cancelled);
+    assert_eq!(scan.total_dirs, 3); // victim, sub, .hidden-dir
+    assert_eq!(scan.total_files, 4); // root.txt, .hidden, deep.bin, inner
+    assert_eq!(scan.total_symlinks, 2);
+    assert_eq!(scan.total_items, 9);
+    assert_eq!(scan.total_bytes, 5 + 6 + 6 + 1);
+
+    let summary = engine::delete_targets("del-1", &inspected, vec![], &cancel, |ev| match ev {
+        DeleteEvent::Progress(p) => match p.phase {
+            DeletePhase::Scanning => saw_scan = true,
+            DeletePhase::DeletingFiles => saw_files = true,
+            DeletePhase::RemovingDirs => saw_dirs = true,
+            DeletePhase::Done => saw_done = true,
+        },
+        DeleteEvent::Completed(_) => saw_completed = true,
+        DeleteEvent::Cancelled(_) => panic!("unexpected cancel"),
+    });
+
+    assert!(saw_scan && saw_files && saw_dirs && saw_done && saw_completed);
+    assert!(!summary.cancelled);
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.deleted_dirs, 3);
+    assert_eq!(summary.deleted_files, 4);
+    assert_eq!(summary.deleted_symlinks, 2);
+    assert_eq!(summary.deleted_items, 9);
+    assert_eq!(summary.freed_bytes, 18);
+
+    assert!(!victim.exists());
+    assert!(outside.exists());
+    assert!(outside_file.exists());
+    assert_eq!(fs::read(&outside_file).unwrap(), b"must survive");
+}
+
+#[test]
+fn caps_failed_items_at_200_and_reports_total_count() {
+    let dir = TempDir::new().unwrap();
+    let victim = dir.path().join("many-errors");
+    fs::create_dir(&victim).unwrap();
+
+    // Create 210 missing/rejected targets to verify `failed_items` caps at 200
+    // while `failed_count` reports the true count.
+    let mut rejected = Vec::new();
+    for i in 0..210 {
+        rejected.push(crate::model::RejectedTarget {
+            original_path: format!("/tmp/fake-{i}"),
+            normalized_path: format!("/tmp/fake-{i}"),
+            code: RejectCode::NotFound,
+            reason: "not found".into(),
+        });
+    }
+
+    let cancel = AtomicBool::new(false);
+    let summary = engine::delete_targets("del-cap", &[], rejected, &cancel, |_| {});
+    assert_eq!(summary.failed_count, 210);
+    assert_eq!(summary.failed_items.len(), 200);
+}
+
+#[test]
+fn partial_failure_permission_denied_continues_deleting_siblings() {
+    // Root can always unlink inside read-only dirs; skip assertion if running as uid 0.
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if is_root {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let victim = dir.path().join("partial");
+    let locked = victim.join("locked");
+    let writable = victim.join("writable");
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir_all(&writable).unwrap();
+    fs::write(locked.join("protected.txt"), b"locked").unwrap();
+    fs::write(writable.join("ok.txt"), b"ok").unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let inspected = vec![paths::inspect_path(victim.to_str().unwrap()).unwrap()];
+    let cancel = AtomicBool::new(false);
+    let summary = engine::delete_targets("del-partial", &inspected, vec![], &cancel, |_| {});
+
+    // Restore permissions so TempDir cleanup succeeds.
+    let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+    assert!(summary.failed_count >= 1);
+    assert!(!writable.exists());
+    assert!(locked.join("protected.txt").exists());
+}
+
+#[test]
+fn detects_toctou_replacement_and_skips_deletion() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("swap.txt");
+    fs::write(&target, b"original").unwrap();
+
+    let inspected = vec![paths::inspect_path(target.to_str().unwrap()).unwrap()];
+
+    // Replace file with a different inode.
+    fs::remove_file(&target).unwrap();
+    fs::write(&target, b"replacement").unwrap();
+
+    let new_ino = fs::symlink_metadata(&target).unwrap().ino();
+    assert_ne!(new_ino, inspected[0].id.ino);
+
+    let cancel = AtomicBool::new(false);
+    let summary = engine::delete_targets("del-toctou", &inspected, vec![], &cancel, |_| {});
+    assert_eq!(summary.deleted_items, 0);
+    assert!(summary.failed_count >= 1);
+    assert_eq!(summary.failed_items[0].code, "TOCTOU_MISMATCH");
+    assert!(target.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"replacement");
+}
+
+#[test]
+fn cancel_before_delete_leaves_files_untouched() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("keep.txt");
+    fs::write(&file, b"keep me").unwrap();
+
+    let inspected = vec![paths::inspect_path(file.to_str().unwrap()).unwrap()];
+    let cancel = AtomicBool::new(true);
+
+    let mut saw_cancelled = false;
+    let summary = engine::delete_targets("del-cancel", &inspected, vec![], &cancel, |ev| {
+        if matches!(ev, DeleteEvent::Cancelled(_)) {
+            saw_cancelled = true;
+        }
+    });
+
+    assert!(summary.cancelled);
+    assert!(saw_cancelled);
+    assert_eq!(summary.deleted_items, 0);
+    assert!(file.exists());
+}
+
+#[test]
+fn continuous_drops_accumulate_across_all_four_source_combinations() {
+    let combinations = [
+        (DropSource::Window, DropSource::Window),
+        (DropSource::Window, DropSource::Dock),
+        (DropSource::Dock, DropSource::Window),
+        (DropSource::Dock, DropSource::Dock),
+    ];
+
+    for (first, second) in combinations {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"aaa").unwrap();
+        fs::write(&b, b"bbbb").unwrap();
+
+        let jobs = Jobs::new();
+        // Frontend ready for hot accumulation.
+        assert!(jobs.take_pending().is_none());
+
+        let o1 = jobs
+            .register_drop(first, vec![a.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(o1.emit);
+        assert_eq!(o1.batch.batch_id, 1);
+
+        let o2 = jobs
+            .register_drop(second, vec![b.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(o2.emit);
+        assert_eq!(o2.batch.batch_id, 2);
+        assert_eq!(o2.batch.paths.len(), 2);
+
+        // Scan is read-only and does NOT consume grants.
+        let (scan_acc, scan_rej, scan_cancel) = jobs
+            .begin_scan("scan", o2.batch.batch_id, o2.batch.paths.clone())
+            .unwrap();
+        assert_eq!(scan_acc.len(), 2);
+        assert!(scan_rej.is_empty());
+        let scan_sum = engine::scan_targets("scan", &scan_acc, scan_rej, &scan_cancel, |_| {});
+        assert_eq!(scan_sum.total_files, 2);
+        jobs.finish_job("scan", false);
+
+        // Delete consumes grants and deletes both accumulated targets.
+        let (del_acc, del_rej, del_cancel) = jobs
+            .begin_delete("del", o2.batch.batch_id, o2.batch.paths.clone())
+            .unwrap();
+        let del_sum = engine::delete_targets("del", &del_acc, del_rej, &del_cancel, |_| {});
+        jobs.finish_job("del", true);
+
+        assert_eq!(del_sum.deleted_files, 2);
+        assert!(!a.exists() && !b.exists());
+
+        // Grants are consumed; reusing old batch id must fail.
+        assert!(
+            jobs.begin_delete("del-2", o2.batch.batch_id, vec![])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn stale_parent_directory_does_not_swallow_freshly_dropped_child() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    fs::write(parent.join("old.txt"), b"old").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+
+    let o1 = jobs
+        .register_drop(
+            DropSource::Window,
+            vec![parent.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    assert_eq!(o1.batch.batch_id, 1);
+
+    // Replace parent directory externally with a new inode and a sibling + target child.
+    fs::remove_dir_all(&parent).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let child = parent.join("fresh-child.txt");
+    let sibling = parent.join("keep-sibling.txt");
+    fs::write(&child, b"fresh").unwrap();
+    fs::write(&sibling, b"keep").unwrap();
+
+    // Drop the child explicitly -> combined batch contains [stale parent, fresh child].
+    let o2 = jobs
+        .register_drop(
+            DropSource::Window,
+            vec![child.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    assert_eq!(o2.batch.batch_id, 2);
+    assert_eq!(o2.batch.paths.len(), 2);
+
+    // Scan: authorize BEFORE folding -> parent rejected as INVALID_PATH, child accepted!
+    let (scan_acc, scan_rej, _) = jobs
+        .begin_scan("scan", o2.batch.batch_id, o2.batch.paths.clone())
+        .unwrap();
+    assert_eq!(scan_acc.len(), 1);
+    assert_eq!(scan_acc[0].target.name, "fresh-child.txt");
+    assert_eq!(scan_rej.len(), 1);
+    assert_eq!(scan_rej[0].code, RejectCode::InvalidPath);
+    jobs.finish_job("scan", false);
+
+    // Note: scan pruned stale parent from staged_paths; re-drop parent test isn't needed for delete:
+    // Verify delete works on fresh child and leaves replaced parent + sibling intact.
+    let (del_acc, del_rej, del_cancel) = jobs
+        .begin_delete("del", o2.batch.batch_id, o2.batch.paths.clone())
+        .unwrap();
+    let del_sum = engine::delete_targets("del", &del_acc, del_rej, &del_cancel, |_| {});
+    jobs.finish_job("del", true);
+
+    assert_eq!(del_sum.deleted_files, 1);
+    assert!(!child.exists());
+    assert!(parent.exists());
+    assert!(sibling.exists());
+
+    // Also test delete-first directly without prior scan pruning:
+    let parent2 = dir.path().join("parent2");
+    fs::create_dir(&parent2).unwrap();
+    let o3 = jobs
+        .register_drop(
+            DropSource::Window,
+            vec![parent2.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    fs::remove_dir_all(&parent2).unwrap();
+    fs::create_dir(&parent2).unwrap();
+    let child2 = parent2.join("child2.txt");
+    let sibling2 = parent2.join("sibling2.txt");
+    fs::write(&child2, b"c2").unwrap();
+    fs::write(&sibling2, b"s2").unwrap();
+
+    let o4 = jobs
+        .register_drop(
+            DropSource::Window,
+            vec![child2.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+    assert!(o4.batch.batch_id > o3.batch.batch_id);
+    let (acc4, rej4, cancel4) = jobs
+        .begin_delete("del-4", o4.batch.batch_id, o4.batch.paths.clone())
+        .unwrap();
+    assert_eq!(acc4.len(), 1);
+    assert_eq!(rej4.len(), 1);
+    assert_eq!(rej4[0].code, RejectCode::InvalidPath);
+    let sum4 = engine::delete_targets("del-4", &acc4, rej4, &cancel4, |_| {});
+    jobs.finish_job("del-4", true);
+
+    assert_eq!(sum4.deleted_files, 1);
+    assert_eq!(sum4.failed_count, 1);
+    assert_eq!(sum4.failed_items[0].code, "INVALID_PATH");
+    assert!(!child2.exists());
+    assert!(parent2.exists());
+    assert!(sibling2.exists());
+}
+
+#[test]
+fn clear_grants_rejects_stale_batch_and_allows_idempotent_empty() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    // No active batch -> idempotent Ok(())
+    assert!(jobs.clear_grants(1).is_ok());
+
+    let o1 = jobs
+        .register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()])
+        .unwrap();
+    let o2 = jobs
+        .register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+
+    // Stale clear_grants(1) MUST return Err and preserve batch 2.
+    assert!(jobs.clear_grants(o1.batch.batch_id).is_err());
+
+    // Batch 2 is still authorized.
+    let (acc, _, _) = jobs
+        .begin_scan("scan-2", o2.batch.batch_id, o2.batch.paths.clone())
+        .unwrap();
+    assert_eq!(acc.len(), 2);
+    jobs.finish_job("scan-2", false);
+
+    // Matching clear_grants(2) succeeds and clears state.
+    assert!(jobs.clear_grants(o2.batch.batch_id).is_ok());
+    // Repeated clear_grants(2) is idempotent Ok(()).
+    assert!(jobs.clear_grants(o2.batch.batch_id).is_ok());
+    assert!(
+        jobs.begin_scan("scan-3", o2.batch.batch_id, o2.batch.paths)
+            .is_err()
+    );
+}
+
+#[test]
+fn drop_during_active_delete_returns_batch_id_zero_and_preserves_state() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    let o1 = jobs
+        .register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()])
+        .unwrap();
+
+    let _ = jobs
+        .begin_delete("del-active", o1.batch.batch_id, o1.batch.paths)
+        .unwrap();
+
+    // During delete: drop returns batch_id = 0 without altering active state.
+    let during = jobs
+        .register_drop(DropSource::Dock, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+    assert_eq!(during.batch.batch_id, 0);
+    assert!(during.emit);
+
+    // Close guard blocks close during active delete.
+    assert!(!jobs.prepare_close());
+    // Clearing grants during active delete fails.
+    assert!(jobs.clear_grants(o1.batch.batch_id).is_err());
+
+    jobs.finish_job("del-active", true);
+
+    // After delete finishes, next drop gets a new positive batch id and does NOT include `a`.
+    let after = jobs
+        .register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(after.batch.batch_id > o1.batch.batch_id);
+    assert_eq!(after.batch.paths, vec![b.to_string_lossy().into_owned()]);
+}
+
+#[test]
+fn cold_start_handoff_preserves_rejected_once_and_prevents_batch_id_reuse() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let c = dir.path().join("c.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+    fs::write(&c, b"c").unwrap();
+
+    let jobs = Jobs::new();
+
+    // Dock drop before frontend ready: valid `a` + protected `/System`.
+    let dock = jobs
+        .register_drop(
+            DropSource::Dock,
+            vec![a.to_string_lossy().into_owned(), "/System".to_owned()],
+        )
+        .unwrap();
+    assert!(!dock.emit);
+    assert_eq!(dock.batch.batch_id, 1);
+
+    // Window drop arrives BEFORE take_pending_paths(): emits batch 2 with [a, /System, b]
+    // AND stores it as pending for replay (deduped by batchId) with pending_emitted = true.
+    let win = jobs
+        .register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(win.emit);
+    assert_eq!(win.batch.batch_id, 2);
+    assert_eq!(
+        win.batch.paths,
+        vec![
+            a.to_string_lossy().into_owned(),
+            "/System".to_owned(),
+            b.to_string_lossy().into_owned()
+        ]
+    );
+
+    // Another cold-start Dock drop before take_pending_paths() MUST advance batch id (not reuse 2!).
+    let dock2 = jobs
+        .register_drop(DropSource::Dock, vec![c.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(!dock2.emit);
+    assert_eq!(dock2.batch.batch_id, 3);
+
+    // take_pending_paths returns batch 3 once and marks frontend ready.
+    let pending = jobs.take_pending().unwrap();
+    assert_eq!(pending.batch_id, 3);
+    assert!(jobs.take_pending().is_none());
+
+    // Subsequent hot drop does NOT replay `/System` and keeps [a, b, c] accumulated.
+    let d = dir.path().join("d.txt");
+    fs::write(&d, b"d").unwrap();
+    let hot = jobs
+        .register_drop(DropSource::Window, vec![d.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(hot.emit);
+    assert_eq!(hot.batch.batch_id, 4);
+    assert!(!hot.batch.paths.iter().any(|p| p == "/System"));
+    assert_eq!(hot.batch.paths.len(), 4);
+
+    // Close before take_pending clears pending + emitted state too.
+    let jobs2 = Jobs::new();
+    let _ = jobs2.register_drop(DropSource::Dock, vec![a.to_string_lossy().into_owned()]);
+    let _ = jobs2.register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()]);
+    assert!(jobs2.prepare_close());
+    assert!(jobs2.take_pending().is_none());
+}
+
+#[test]
+fn prepare_close_cancels_running_scans_and_clears_grants() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, b"a").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    let o = jobs
+        .register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()])
+        .unwrap();
+    let (_, _, cancel) = jobs
+        .begin_scan("scan-open", o.batch.batch_id, o.batch.paths.clone())
+        .unwrap();
+
+    assert!(!cancel.load(Ordering::Relaxed));
+    assert!(jobs.prepare_close());
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(
+        jobs.begin_scan("scan-after", o.batch.batch_id, o.batch.paths)
+            .is_err()
+    );
+}
+
+#[test]
+fn window_gate_coordinates_cold_start_idempotency_and_retries_on_failure() {
+    let gate = WindowGate::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // Before ready: Opened / Reopen must NOT show blank window.
+    assert!(!gate.show_if_ready(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!gate.is_ready());
+    assert!(!gate.is_shown());
+
+    // First reveal fails (e.g., native w.show() returns Err): ready becomes true, shown stays false.
+    assert!(!gate.reveal_once(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        false
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(gate.is_ready());
+    assert!(!gate.is_shown());
+
+    // Fallback timer retries and succeeds!
+    assert!(gate.reveal_once(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(gate.is_shown());
+
+    // Subsequent reveal_once (StrictMode duplicate / redundant fallback) is a no-op.
+    assert!(!gate.reveal_once(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // After ready, Reopen / hot Opened CAN re-show and focus the window.
+    assert!(gate.show_if_ready(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        true
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn ipc_json_contract_matches_leda_11_without_dry_run() {
+    let summary = DeleteSummary {
+        job_id: "j1".into(),
+        deleted_items: 3,
+        deleted_files: 2,
+        deleted_dirs: 1,
+        deleted_symlinks: 0,
+        total_items: 3,
+        freed_bytes: 42,
+        failed_count: 0,
+        failed_items: vec![],
+        cancelled: false,
+        elapsed_ms: 10,
+    };
+    let val = serde_json::to_value(&summary).unwrap();
+    assert!(val.get("dryRun").is_none());
+    assert!(val.get("dry_run").is_none());
+    assert_eq!(val["jobId"], "j1");
+    assert_eq!(val["deletedItems"], 3);
+
+    let phase_json = serde_json::to_value(DeletePhase::DeletingFiles).unwrap();
+    assert_eq!(phase_json, "deleting_files");
+    assert_eq!(
+        serde_json::to_value(DeletePhase::RemovingDirs).unwrap(),
+        "removing_dirs"
+    );
+    assert_eq!(
+        serde_json::to_value(DeletePhase::Scanning).unwrap(),
+        "scanning"
+    );
+    assert_eq!(serde_json::to_value(DeletePhase::Done).unwrap(), "done");
+
+    let ev = DeleteEvent::Completed(summary);
+    let ev_val = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev_val["event"], "completed");
+    assert!(ev_val["data"].get("dryRun").is_none());
+
+    let blocked = serde_json::to_value(CloseBlockedPayload { reason: "deleting" }).unwrap();
+    assert_eq!(blocked, serde_json::json!({ "reason": "deleting" }));
+
+    let scan_ev = ScanEvent::Progress(crate::model::ScanProgress {
+        job_id: "s1".into(),
+        scanned_items: 1,
+        scanned_files: 1,
+        scanned_dirs: 0,
+        scanned_symlinks: 0,
+        total_bytes: 10,
+        elapsed_ms: 1,
+    });
+    let scan_val = serde_json::to_value(&scan_ev).unwrap();
+    assert_eq!(scan_val["event"], "progress");
+    assert_eq!(scan_val["data"]["jobId"], "s1");
+}
+
+#[test]
+fn top_level_symlink_to_dir_deletes_only_symlink() {
+    let dir = TempDir::new().unwrap();
+    let real_dir = dir.path().join("real-dir");
+    let real_file = real_dir.join("stay.txt");
+    let link = dir.path().join("link-dir");
+    fs::create_dir(&real_dir).unwrap();
+    fs::write(&real_file, b"keep").unwrap();
+    symlink(&real_dir, &link).unwrap();
+
+    let inspected = vec![paths::inspect_path(link.to_str().unwrap()).unwrap()];
+    assert_eq!(inspected[0].target.kind, TargetKind::Symlink);
+
+    let cancel = AtomicBool::new(false);
+    let sum = engine::delete_targets("del-sym", &inspected, vec![], &cancel, |_| {});
+    assert_eq!(sum.deleted_symlinks, 1);
+    assert_eq!(sum.deleted_dirs, 0);
+    assert_eq!(sum.deleted_files, 0);
+    assert_eq!(sum.failed_count, 0);
+    assert!(!link.exists() && fs::symlink_metadata(&link).is_err());
+    assert!(real_file.exists());
+}
+
+#[test]
+fn replaces_historical_file_between_drops_without_refreshing_grant() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, b"old-a").unwrap();
+    fs::write(&b, b"b").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    let _ = jobs.register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()]);
+
+    // Externally replace `a`
+    fs::remove_file(&a).unwrap();
+    fs::write(&a, b"new-a").unwrap();
+
+    // Drop `b` only -> MUST NOT refresh grant for `a`.
+    let o2 = jobs
+        .register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+    let (scan_acc, scan_rej, _) = jobs
+        .begin_scan("s", o2.batch.batch_id, o2.batch.paths.clone())
+        .unwrap();
+    assert_eq!(scan_acc.len(), 1);
+    assert_eq!(scan_acc[0].target.name, "b.txt");
+    assert_eq!(scan_rej.len(), 1);
+    assert_eq!(scan_rej[0].code, RejectCode::InvalidPath);
+    jobs.finish_job("s", false);
+
+    // Next drop `c` no longer carries stale `a` (pruned by scan).
+    let c = dir.path().join("c.txt");
+    fs::write(&c, b"c").unwrap();
+    let o3 = jobs
+        .register_drop(DropSource::Window, vec![c.to_string_lossy().into_owned()])
+        .unwrap();
+    assert!(!o3.batch.paths.iter().any(|p| p.ends_with("a.txt")));
+    assert_eq!(o3.batch.paths.len(), 2);
+
+    // Explicitly re-dropping `a` DOES refresh grant for `a`.
+    let o4 = jobs
+        .register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()])
+        .unwrap();
+    let (acc4, rej4, _) = jobs
+        .begin_scan("s4", o4.batch.batch_id, o4.batch.paths)
+        .unwrap();
+    assert_eq!(acc4.len(), 3);
+    assert!(rej4.is_empty());
+    jobs.finish_job("s4", false);
+}
+
+#[test]
+fn cold_start_window_drop_replays_once_via_take_pending_with_same_batch_id() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+
+    let jobs = Jobs::new();
+    let o = jobs
+        .register_drop(
+            DropSource::Window,
+            vec![
+                a.to_string_lossy().into_owned(),
+                "/System".to_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    assert!(o.emit);
+    assert_eq!(o.batch.batch_id, 1);
+
+    let replayed = jobs.take_pending().unwrap();
+    assert_eq!(replayed, o.batch);
+    assert!(jobs.take_pending().is_none());
+
+    // Subsequent hot drop does NOT replay `/System`.
+    let c = dir.path().join("c.txt");
+    fs::write(&c, b"c").unwrap();
+    let hot = jobs
+        .register_drop(DropSource::Window, vec![c.to_string_lossy().into_owned()])
+        .unwrap();
+    assert_eq!(hot.batch.batch_id, 2);
+    assert!(!hot.batch.paths.iter().any(|p| p == "/System"));
+    assert_eq!(hot.batch.paths.len(), 3);
+}
+
+#[test]
+fn deletes_deep_nested_directories_bottom_up_and_handles_empty_drop() {
+    let jobs = Jobs::new();
+    assert!(jobs.register_drop(DropSource::Window, vec![]).is_none());
+    assert!(jobs.register_drop(DropSource::Dock, vec![]).is_none());
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("deep");
+    let leaf = root.join("l1/l2/l3/l4/l5");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(leaf.join("end.dat"), b"end").unwrap();
+    fs::write(root.join("l1/mid.dat"), b"mid").unwrap();
+
+    let inspected = vec![paths::inspect_path(root.to_str().unwrap()).unwrap()];
+    let cancel = AtomicBool::new(false);
+    let mut all_fps_valid = true;
+    let sum = engine::delete_targets("del-deep", &inspected, vec![], &cancel, |ev| {
+        if let DeleteEvent::Progress(p) = ev
+            && (!p.files_per_sec.is_finite() || p.files_per_sec < 0.0)
+        {
+            all_fps_valid = false;
+        }
+    });
+    assert!(all_fps_valid);
+    assert_eq!(sum.deleted_dirs, 6);
+    assert_eq!(sum.deleted_files, 2);
+    assert_eq!(sum.failed_count, 0);
+    assert!(!root.exists());
+}
