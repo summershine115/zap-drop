@@ -274,7 +274,7 @@ pub fn protected_reason(path: &Path) -> Option<&'static str> {
             return Some(reason);
         }
         if let Ok(canon_home) = std::fs::canonicalize(&home)
-            && canon_home != home
+            && !paths_equal(&canon_home, &home)
             && let Some(reason) = protected_reason_for_home(path, &canon_home)
         {
             return Some(reason);
@@ -286,40 +286,82 @@ pub fn protected_reason(path: &Path) -> Option<&'static str> {
 
 fn protected_reason_against_roots(path: &Path) -> Option<&'static str> {
     for &exact in EXACT_PROTECTED_SYSTEM {
-        if path == Path::new(exact) {
+        if paths_equal(path, Path::new(exact)) {
             return Some("系统关键目录，已硬性禁止删除");
         }
     }
 
     for &prefix in SUBTREE_PROTECTED_SYSTEM {
-        if path.starts_with(prefix) {
+        if path_starts_with(path, Path::new(prefix)) {
             return Some("受保护的系统目录或其子项，已硬性禁止删除");
         }
     }
 
     // Protect direct user home folders like `/Users/<username>` (depth == 3: `/`, `Users`, `<user>`).
-    if let Ok(rel) = path.strip_prefix("/Users") {
-        let mut comps = rel.components();
-        if matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none() {
-            return Some("用户主目录，已硬性禁止删除");
-        }
+    if let Some(mut comps) = strip_path_prefix(path, Path::new("/Users"))
+        && matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
+    {
+        return Some("用户主目录，已硬性禁止删除");
     }
 
     None
 }
 
 fn protected_reason_for_home(path: &Path, home: &Path) -> Option<&'static str> {
-    if path == home {
+    if paths_equal(path, home) {
         return Some("用户主目录，已硬性禁止删除");
     }
 
     for &child in EXACT_PROTECTED_HOME_CHILDREN {
-        if path == home.join(child) {
+        if paths_equal(path, &home.join(child)) {
             return Some("用户顶层关键目录，已硬性禁止删除");
         }
     }
 
     None
+}
+
+#[cfg(target_os = "macos")]
+fn components_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Normal(lhs), Component::Normal(rhs)) => lhs
+            .as_encoded_bytes()
+            .eq_ignore_ascii_case(rhs.as_encoded_bytes()),
+        _ => a == b,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn components_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    a == b
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let mut lhs = a.components();
+    let mut rhs = b.components();
+    loop {
+        match (lhs.next(), rhs.next()) {
+            (Some(x), Some(y)) if components_eq(x, y) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn strip_path_prefix<'a>(path: &'a Path, prefix: &Path) -> Option<std::path::Components<'a>> {
+    let mut path_comps = path.components();
+    for expected in prefix.components() {
+        let actual = path_comps.next()?;
+        if !components_eq(actual, expected) {
+            return None;
+        }
+    }
+    Some(path_comps)
+}
+
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    strip_path_prefix(path, prefix).is_some()
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {

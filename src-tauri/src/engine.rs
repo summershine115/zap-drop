@@ -13,7 +13,7 @@ use rustix::fs::{AtFlags, Dir, FileType, OFlags, Stat, fstat, open, openat, stat
 
 use crate::model::{
     DeleteEvent, DeletePhase, DeleteProgress, DeleteSummary, FileId, InspectedTarget, ItemError,
-    MAX_ERROR_ITEMS, RejectedTarget, ScanEvent, ScanProgress, ScanSummary, TargetKind,
+    MAX_ERROR_ITEMS, RejectCode, RejectedTarget, ScanEvent, ScanProgress, ScanSummary, TargetKind,
     ValidatedTarget,
 };
 
@@ -584,7 +584,11 @@ where
     let event_cb = Mutex::new(&mut on_event);
 
     // Pre-rejected items (e.g. stale parent or unauthorized path) are reported in failed_items.
+    // Folded duplicates/nested paths are handled together with their parent target, not failures.
     for rej in &rejected {
+        if rej.code == RejectCode::DuplicateOrNested {
+            continue;
+        }
         errors.push(
             rej.normalized_path.clone(),
             format_reject_code(rej.code),

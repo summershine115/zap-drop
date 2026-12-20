@@ -880,3 +880,167 @@ fn deletes_deep_nested_directories_bottom_up_and_handles_empty_drop() {
     assert_eq!(sum.failed_count, 0);
     assert!(!root.exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn blocks_case_insensitive_protected_paths_and_allows_symlink_target() {
+    let mut protected = vec![
+        "/applications".to_owned(),
+        "/APPLICATIONS".to_owned(),
+        "/library".to_owned(),
+        "/system".to_owned(),
+        "/system/library".to_owned(),
+        "/SYSTEM/Library/CoreServices".to_owned(),
+        "/users".to_owned(),
+        "/USERS".to_owned(),
+        "/users/someone".to_owned(),
+        "/Users/SOMEONE".to_owned(),
+        "/private/ETC".to_owned(),
+        "/private/TMP".to_owned(),
+        "/VAR/folders".to_owned(),
+        "/BIN/ls".to_owned(),
+        "/USR/bin".to_owned(),
+        "/OPT".to_owned(),
+        "/VOLUMES".to_owned(),
+    ];
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = Path::new(&home);
+        let h_str = h.to_string_lossy();
+        protected.push(h_str.to_ascii_lowercase());
+        protected.push(h_str.to_ascii_uppercase());
+        for child in [
+            "desktop",
+            "DOCUMENTS",
+            "downloads",
+            "library",
+            "pictures",
+            "movies",
+            "music",
+            "public",
+            "applications",
+            ".trash",
+            ".SSH",
+            ".config",
+        ] {
+            protected.push(h.join(child).to_string_lossy().into_owned());
+        }
+    }
+
+    let result = paths::validate_paths(&protected);
+    assert!(
+        result.accepted.is_empty(),
+        "expected no case-varied protected paths accepted, got: {:?}",
+        result.accepted
+    );
+    for rej in &result.rejected {
+        assert_eq!(
+            rej.code,
+            RejectCode::ProtectedPath,
+            "path {} should be PROTECTED_PATH, got {:?}",
+            rej.original_path,
+            rej.code
+        );
+    }
+
+    // Similar non-protected prefixes must remain unprotected.
+    assert!(!paths::is_protected_path(Path::new("/applications-test")));
+    assert!(!paths::is_protected_path(Path::new(
+        "/users/someone/desktop-backup"
+    )));
+
+    // Symlink pointing to a case-varied protected path must still be accepted as a symlink
+    // and only the symlink itself may be deleted.
+    let dir = TempDir::new().unwrap();
+    let link_path = dir.path().join("link-to-lower-system");
+    symlink("/system", &link_path).unwrap();
+
+    let sym_result = paths::validate_paths(&[link_path.to_string_lossy().into_owned()]);
+    assert_eq!(sym_result.accepted.len(), 1);
+    assert!(sym_result.rejected.is_empty());
+    assert_eq!(sym_result.accepted[0].kind, TargetKind::Symlink);
+
+    let inspected = vec![paths::inspect_path(link_path.to_str().unwrap()).unwrap()];
+    let cancel = AtomicBool::new(false);
+    let summary = engine::delete_targets("del-sym-case", &inspected, vec![], &cancel, |_| {});
+    assert_eq!(summary.deleted_symlinks, 1);
+    assert_eq!(summary.failed_count, 0);
+    assert!(fs::symlink_metadata(&link_path).is_err());
+    assert!(Path::new("/System").exists());
+
+    // Symlinked parent into a case-varied protected subtree must still be rejected.
+    let parent_link = dir.path().join("sys-lower-parent");
+    symlink("/system", &parent_link).unwrap();
+    let blocked_child = parent_link.join("library");
+    let blocked_res = paths::validate_paths(&[blocked_child.to_string_lossy().into_owned()]);
+    assert!(blocked_res.accepted.is_empty());
+    assert_eq!(blocked_res.rejected.len(), 1);
+    assert_eq!(blocked_res.rejected[0].code, RejectCode::ProtectedPath);
+}
+
+#[test]
+fn delete_targets_skips_duplicate_or_nested_rejected_entries() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("parent");
+    let child = parent.join("child.txt");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&child, b"nested").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    let parent_str = parent.to_string_lossy().into_owned();
+    let child_str = child.to_string_lossy().into_owned();
+    let batch = jobs
+        .register_drop(
+            DropSource::Window,
+            vec![parent_str.clone(), child_str.clone()],
+        )
+        .unwrap();
+
+    // Pass both nested child and exact duplicate parent directly to begin_delete.
+    let (acc, rej, cancel) = jobs
+        .begin_delete(
+            "del-nested",
+            batch.batch.batch_id,
+            vec![parent_str.clone(), child_str, parent_str],
+        )
+        .unwrap();
+    assert_eq!(acc.len(), 1);
+    assert_eq!(rej.len(), 2);
+    assert!(rej.iter().all(|r| r.code == RejectCode::DuplicateOrNested));
+
+    let summary = engine::delete_targets("del-nested", &acc, rej, &cancel, |_| {});
+    jobs.finish_job("del-nested", true);
+
+    assert_eq!(summary.deleted_dirs, 1);
+    assert_eq!(summary.deleted_files, 1);
+    assert_eq!(summary.failed_count, 0);
+    assert!(summary.failed_items.is_empty());
+    assert!(!parent.exists());
+
+    // Real rejections alongside DUPLICATE_OR_NESTED must still be reported as failures.
+    let mixed_rejected = vec![
+        crate::model::RejectedTarget {
+            original_path: "/tmp/dup".into(),
+            normalized_path: "/tmp/dup".into(),
+            code: RejectCode::DuplicateOrNested,
+            reason: "dup".into(),
+        },
+        crate::model::RejectedTarget {
+            original_path: "/tmp/missing".into(),
+            normalized_path: "/tmp/missing".into(),
+            code: RejectCode::NotFound,
+            reason: "missing".into(),
+        },
+    ];
+    let mixed_sum = engine::delete_targets(
+        "del-mixed-rej",
+        &[],
+        mixed_rejected,
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(mixed_sum.failed_count, 1);
+    assert_eq!(mixed_sum.failed_items.len(), 1);
+    assert_eq!(mixed_sum.failed_items[0].code, "NOT_FOUND");
+}
