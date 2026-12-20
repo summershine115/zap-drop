@@ -490,10 +490,13 @@ describe("ZapDrop frontend regression suite", () => {
       expect(screen.queryByLabelText("隐藏窗口")).toBeNull();
       expect(container.querySelector(".status-pill")).toBeNull();
 
-      // Minimal DropzoneView with 96x96 well, .scroll-panel, and drag highlight
+      // Minimal DropzoneView with 96x96 well, folder+arrow icon, .scroll-panel, and drag highlight
       expect(container.querySelector(".dropzone-view .scroll-panel")).not.toBeNull();
       const well = container.querySelector(".dropzone-well");
       expect(well).not.toBeNull();
+      const icon = well?.querySelector("svg.dropzone-well-icon");
+      expect(icon).not.toBeNull();
+      expect(icon?.querySelectorAll("path")).toHaveLength(2);
       expect(screen.getByRole("heading", { level: 2 })).toBeTruthy();
 
       emitDragEvent({ type: "enter", paths: ["/tmp/a.txt", "/tmp/b.txt"] });
@@ -523,13 +526,42 @@ describe("ZapDrop frontend regression suite", () => {
       expect(css).not.toContain(".native-switch");
       expect(css).not.toContain(".switch-row");
 
-      // WCAG AA contrast checks for light & dark solid buttons
+      // Original LEDA-11 visual alignment invariants
+      expect(css).toMatch(
+        /\.titlebar\s*\{[^}]*height:\s*44px[^}]*border-bottom:\s*1px solid var\(--border\)[^}]*background:\s*var\(--titlebar-bg\)/s,
+      );
+      expect(css).toMatch(
+        /\.dropzone-well\s*\{[^}]*width:\s*96px[^}]*height:\s*96px[^}]*border-radius:\s*24px[^}]*border:\s*2px dashed var\(--border-strong\)[^}]*background:\s*transparent/s,
+      );
+      expect(css).toMatch(
+        /\.dropzone-well\.is-dragging\s*\{[^}]*border-color:\s*var\(--accent\)[^}]*background:\s*var\(--accent-soft\)/s,
+      );
+      expect(css).toMatch(
+        /\.dropzone-headline\s*\{[^}]*font-size:\s*19px[^}]*font-weight:\s*300[^}]*color:\s*var\(--text-secondary\)/s,
+      );
+      expect(css).toMatch(
+        /\.dropzone-headline strong\s*\{[^}]*font-weight:\s*600[^}]*color:\s*var\(--text-primary\)/s,
+      );
+      expect(css).toMatch(
+        /\.dropzone-subtitle\s*\{[^}]*font-size:\s*12px[^}]*color:\s*var\(--text-muted\)/s,
+      );
+
+      // WCAG AA contrast checks for light & dark solid buttons, titlebar, and dropzone typography
       const extractVar = (name: string): string => {
         const match = css.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
         expect(match, `Missing CSS token ${name}`).not.toBeNull();
         return match![1];
       };
 
+      const lightCanvas = extractVar("--bg-light");
+      const lightTitlebar = extractVar("--titlebar-bg-light");
+      const darkTitlebar = extractVar("--titlebar-bg-dark");
+      const lightTextPrimary = extractVar("--text-primary-light");
+      const lightTextSecondary = extractVar("--text-secondary-light");
+      const lightTextMuted = extractVar("--text-muted-light");
+      const darkTextPrimary = extractVar("--text-primary-dark");
+      const darkTextSecondary = extractVar("--text-secondary-dark");
+      const darkTextMuted = extractVar("--text-muted-dark");
       const lightPrimary = extractVar("--btn-primary-bg-light");
       const lightPrimaryHover = extractVar("--btn-primary-bg-hover-light");
       const lightDanger = extractVar("--btn-danger-bg-light");
@@ -539,6 +571,15 @@ describe("ZapDrop frontend regression suite", () => {
       const darkDanger = extractVar("--btn-danger-bg-dark");
       const darkDangerHover = extractVar("--btn-danger-bg-hover-dark");
       const darkCanvas = extractVar("--bg-dark");
+
+      expect(lightTitlebar).not.toBe(lightCanvas);
+      expect(darkTitlebar).not.toBe(darkCanvas);
+      expect(contrastRatio(lightTextPrimary, lightTitlebar)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(darkTextPrimary, darkTitlebar)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(lightTextSecondary, lightCanvas)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(darkTextSecondary, darkCanvas)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(lightTextMuted, lightCanvas)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(darkTextMuted, darkCanvas)).toBeGreaterThanOrEqual(4.5);
 
       for (const fill of [
         lightPrimary,

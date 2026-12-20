@@ -5,23 +5,23 @@ type IconProps = SVGProps<SVGSVGElement>;
 export function DropTargetIcon(props: IconProps) {
   return (
     <svg
-      viewBox="0 0 40 40"
+      viewBox="0 0 36 36"
       fill="none"
       aria-hidden="true"
       focusable="false"
       {...props}
     >
       <path
-        d="M20 7v16m0 0-5.5-5.5M20 23l5.5-5.5"
+        d="M4 10.5a3 3 0 0 1 3-3h6.4a2.6 2.6 0 0 1 2.05 1l1.55 2a2.2 2.2 0 0 0 1.75.85H29a3 3 0 0 1 3 3V26.5a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-16Z"
         stroke="currentColor"
-        strokeWidth="2.2"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
-        d="M10 25.5V29a3.5 3.5 0 0 0 3.5 3.5h13A3.5 3.5 0 0 0 30 29v-3.5"
+        d="M18 15.75v8.75m0 0-3.75-3.75M18 24.5l3.75-3.75"
         stroke="currentColor"
-        strokeWidth="2.2"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
