@@ -8,9 +8,26 @@
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-v2-24C8DB" />
     <img alt="Rust" src="https://img.shields.io/badge/Rust-edition%202024-DEA584" />
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB" />
+    <a href="https://github.com/summershine115/zap-drop/releases/tag/v0.1.0"><img alt="Release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-blue" /></a>
     <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" /></a>
   </p>
+  <p>中文 | <a href="README.en.md">English</a></p>
 </div>
+
+---
+
+## 下载 v0.1.0（Apple Silicon）
+
+**[下载 ZapDrop-0.1.0-macos-arm64.zip](https://github.com/summershine115/zap-drop/releases/download/v0.1.0/ZapDrop-0.1.0-macos-arm64.zip)** · **[v0.1.0 发布页](https://github.com/summershine115/zap-drop/releases/tag/v0.1.0)**
+
+- **适用平台**：仅支持 **Apple Silicon（arm64）**；当前包为 ad-hoc 签名、**未经 Apple 公证**。
+- **安装**：解压后将 `ZapDrop.app` 拖入 `/Applications`。首次打开若被 Gatekeeper 拦截，请在 Finder 中右键点击 `ZapDrop.app` 并选择「打开」；若仍被隔离，可执行：
+
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/ZapDrop.app
+  ```
+
+- **SHA-256**：`4ac624d19d9062bd4746355d4c39a89d30700735813093831d19377edae7653f`
 
 ---
 
@@ -22,7 +39,7 @@
 > ZapDrop 直接调用 `unlinkat` 取消链接，**删除不可恢复**，也不做 SSD 覆写。只把它用在你确定要删的文件上。
 
 > [!NOTE]
-> 不需要 Full Disk Access，不遍历无关目录，只处理你显式拖入的路径。
+> 不需要 Full Disk Access，不遍历无关目录，只处理你显式拖入的路径；先只读扫描、再经你二次确认后才执行删除；关键目录与系统路径硬性拦截；删除全程不跟随符号链接。
 
 ## 界面预览
 
@@ -31,7 +48,7 @@
 | <img src="docs/assets/ui-dropzone.png" width="360" alt="拖放页面：把文件或文件夹拖到此处" /> | <img src="docs/assets/ui-confirm.png" width="360" alt="确认页面：待删项数、逻辑体积、符号链接提示与待删除目标列表" /> |
 | **拖放**：拖到窗口，或拖到 Dock 图标 | **确认**：项数、体积与被拦截路径一目了然 |
 | <img src="docs/assets/ui-deleting.png" width="360" alt="删除中页面：进度条、已删除项数、实时速度与已用时" /> | <img src="docs/assets/ui-result.png" width="360" alt="结果页面：已删除项数、已处理体积、失败项数与总耗时" /> |
-| **并发删除**：阶段、进度、速率与释放空间实时更新 | **结果**：成功、失败、取消都有汇总和明细 |
+| **并发删除**：阶段、进度、速率与已处理体积（逻辑）实时更新 | **结果**：成功、失败、取消都有汇总和明细 |
 
 <sub>截图由真实界面组件搭配示例数据渲染。</sub>
 
@@ -73,9 +90,9 @@
 - **先校验，再确认；扫描全程只读**
   扫描阶段异步统计文件、文件夹、软链接的数量与逻辑体积，并列出被拦截的路径与原因。只有你确认之后才真正执行删除。
 - **为「删得快」设计的并发引擎**
-  基于 Rayon 与 `rustix` 并发调用 `unlinkat` / `AT_REMOVEDIR`：先并行删除文件与软链接，再自底向上移除目录；实时反馈阶段、进度、速率与释放空间。
+  基于 Rayon 与 `rustix` 并发调用 `unlinkat` / `AT_REMOVEDIR`：先并行删除文件与软链接，再自底向上移除目录；实时反馈阶段、进度、速率与已处理体积。
 - **随时可以取消，结果有交代**
-  扫描与删除任务都支持取消。结果页汇总删除数量、释放空间与失败项：失败明细最多保留 200 条，同时报告失败总数。
+  扫描与删除任务都支持取消。结果页汇总删除数量、已处理体积（逻辑）与失败项：失败明细最多保留 200 条，同时报告失败总数；体积按文件逻辑大小统计，可能与物理释放空间存在差异。
 - **每次拖入都是独立授权批次**
   只处理显式拖入、且 `(dev, ino)` 与授权时一致的路径。删除进行中禁止关闭窗口；其他状态下关闭窗口会取消运行中的扫描并清空授权。
 - **键盘顺手**
@@ -108,6 +125,33 @@ ZapDrop 的删除不走废纸篓，所以「该拦的必须拦住」写在引擎
 > [!NOTE]
 > 体积按文件逻辑大小统计，硬链接或 APFS 克隆场景下可能与物理释放空间存在差异；实际结果以逐项报告为准。
 
+## 实测性能对比
+
+**测试环境（2026-12-21 实测）**
+
+- 设备：MacBook Air（Mac17,4），Apple M5（10 核：4 Super + 6 Efficiency），16 GB 内存
+- 系统：macOS 27.2.1（26B131），Darwin 27.2.0
+- 文件系统：APFS（`/tmp` 指向 `/private/tmp`，位于 `/System/Volumes/Data`）
+- 工具链：Rust / Cargo 1.100.1，Python 3.9.6
+- 命令：`bash scripts/bench.sh`（默认 30,000 个文件 / 100 个目录；脚本会为 ZapDrop 与 `/bin/rm -rf` 各生成一份独立的基准数据）
+
+| 指标 | ZapDrop（`zapdrop-bench`） | `/bin/rm -rf` |
+| --- | ---: | ---: |
+| 脚本端到端耗时（`Summary`） | 1.303 s | 1.246 s |
+| 引擎耗时（`engine_ms`） | 1.225 s | 未单独统计 |
+| 处理项数 | 30,101（30,000 文件 + 101 目录） | 目录树全部移除 |
+| 已处理体积（逻辑） | 390,000 B | 未单独统计 |
+| 失败项 / 残留 | 0 失败 / `remaining=0` | `rm_remaining=False` |
+| 吞吐（引擎统计） | 约 24,546 项/秒 | 未单独统计 |
+
+```text
+Generating 30000 files across 100 directories in each /tmp bench root...
+target=/private/tmp/zapdrop-bench-zap-Nt71cp deleted_items=30101 files=30000 dirs=101 symlinks=0 failed=0 freed_bytes=390000 engine_ms=1225 wall_ms=1226.29 items_per_sec=24546 remaining=0
+Summary: zapdrop_wall=1.303s rm_rf_wall=1.246s zap_remaining=False rm_remaining=False
+```
+
+以上为单次实测结果，耗时随硬件与系统负载波动。在此小文件场景下，ZapDrop 与 `/bin/rm -rf` 处于同一量级；ZapDrop 在删除前会再次复核 `(dev, ino)` 等安全条件。体积按文件逻辑大小统计，可能与物理释放空间存在差异；未实测 Finder 移入废纸篓的耗时。
+
 ## 环境要求
 
 - macOS（开发与验证环境为 Apple Silicon macOS；依赖 macOS 文件系统语义与 Dock 打开事件）
@@ -139,7 +183,7 @@ pnpm build
 | --- | --- |
 | `pnpm test` | 前端测试（Vitest + Testing Library + jsdom） |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust 测试 |
-| `bash scripts/bench.sh` | 在 `/tmp` 下生成 30000 个文件 / 100 个目录，对比 ZapDrop 与 `/bin/rm -rf` |
+| `bash scripts/bench.sh` | 在 `/tmp` 下为 ZapDrop 与 `/bin/rm -rf` 各生成一份 30000 个文件 / 100 个目录的独立基准数据，并对比耗时 |
 | `bash scripts/bench.sh <COUNT> <DIRS>` | 自定义基准的文件数与目录数 |
 
 ## 目录概览
