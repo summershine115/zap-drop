@@ -83,6 +83,7 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
             raw,
             raw,
             RejectCode::InvalidPath,
+            "EMPTY_OR_NULL_PATH",
             "路径为空或包含非法空字符",
         ));
     }
@@ -93,6 +94,7 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
             raw,
             raw,
             RejectCode::InvalidPath,
+            "RELATIVE_PATH",
             "仅支持绝对路径，请从 Finder 或 Dock 拖入项目",
         ));
     }
@@ -107,6 +109,7 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
                     raw,
                     raw,
                     RejectCode::InvalidPath,
+                    "PARENT_DIR_TRAVERSAL",
                     "包含 '..' 的路径已被安全策略拒绝，请直接拖入目标",
                 ));
             }
@@ -116,6 +119,7 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
                     raw,
                     raw,
                     RejectCode::InvalidPath,
+                    "UNSUPPORTED_PREFIX",
                     "不支持的路径前缀格式",
                 ));
             }
@@ -125,11 +129,12 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
     let normalized_str = path_to_string(&normalized);
 
     // Check normalized path against protected critical directories before touching the filesystem.
-    if let Some(reason) = protected_reason(&normalized) {
+    if let Some((reason_code, reason)) = protected_reason(&normalized) {
         return Err(reject(
             raw,
             &normalized_str,
             RejectCode::ProtectedPath,
+            reason_code,
             reason,
         ));
     }
@@ -141,11 +146,12 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
         && let Ok(canon_parent) = std::fs::canonicalize(parent)
     {
         let resolved_leaf_path = canon_parent.join(leaf);
-        if let Some(reason) = protected_reason(&resolved_leaf_path) {
+        if let Some((reason_code, reason)) = protected_reason(&resolved_leaf_path) {
             return Err(reject(
                 raw,
                 &normalized_str,
                 RejectCode::ProtectedPath,
+                reason_code,
                 reason,
             ));
         }
@@ -154,12 +160,24 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
     let meta = match std::fs::symlink_metadata(&normalized) {
         Ok(m) => m,
         Err(err) => {
-            let (code, reason) = match err.kind() {
-                ErrorKind::NotFound => (RejectCode::NotFound, "目标不存在或已被移动/删除"),
-                ErrorKind::PermissionDenied => (RejectCode::InvalidPath, "没有权限读取目标元数据"),
-                _ => (RejectCode::InvalidPath, "无法读取目标元数据"),
+            let (code, reason_code, reason) = match err.kind() {
+                ErrorKind::NotFound => (
+                    RejectCode::NotFound,
+                    "NOT_FOUND",
+                    "目标不存在或已被移动/删除",
+                ),
+                ErrorKind::PermissionDenied => (
+                    RejectCode::InvalidPath,
+                    "METADATA_PERMISSION_DENIED",
+                    "没有权限读取目标元数据",
+                ),
+                _ => (
+                    RejectCode::InvalidPath,
+                    "METADATA_UNREADABLE",
+                    "无法读取目标元数据",
+                ),
             };
-            return Err(reject(raw, &normalized_str, code, reason));
+            return Err(reject(raw, &normalized_str, code, reason_code, reason));
         }
     };
 
@@ -177,6 +195,7 @@ pub fn inspect_path(raw: &str) -> Result<InspectedTarget, RejectedTarget> {
             raw,
             &normalized_str,
             RejectCode::InvalidPath,
+            "SPECIAL_FILE_UNSUPPORTED",
             "不支持直接删除该特殊文件系统对象",
         ));
     };
@@ -228,6 +247,7 @@ pub fn dedupe_and_fold(
                 &item.target.original_path,
                 norm,
                 RejectCode::DuplicateOrNested,
+                "DUPLICATE_PATH",
                 "重复的路径，已合并处理",
             ));
             continue;
@@ -243,6 +263,7 @@ pub fn dedupe_and_fold(
                 &item.target.original_path,
                 norm,
                 RejectCode::DuplicateOrNested,
+                "NESTED_IN_PARENT",
                 "已被父目录包含，将随父目录一并处理",
             ));
             continue;
@@ -260,9 +281,9 @@ pub fn is_protected_path(path: &Path) -> bool {
     protected_reason(path).is_some()
 }
 
-pub fn protected_reason(path: &Path) -> Option<&'static str> {
-    if let Some(reason) = protected_reason_against_roots(path) {
-        return Some(reason);
+pub fn protected_reason(path: &Path) -> Option<(&'static str, &'static str)> {
+    if let Some(hit) = protected_reason_against_roots(path) {
+        return Some(hit);
     }
 
     // Also compare home directories when HOME env var is set.
@@ -270,30 +291,33 @@ pub fn protected_reason(path: &Path) -> Option<&'static str> {
         && !home_os.is_empty()
     {
         let home = normalize_lexical(Path::new(&home_os));
-        if let Some(reason) = protected_reason_for_home(path, &home) {
-            return Some(reason);
+        if let Some(hit) = protected_reason_for_home(path, &home) {
+            return Some(hit);
         }
         if let Ok(canon_home) = std::fs::canonicalize(&home)
             && !paths_equal(&canon_home, &home)
-            && let Some(reason) = protected_reason_for_home(path, &canon_home)
+            && let Some(hit) = protected_reason_for_home(path, &canon_home)
         {
-            return Some(reason);
+            return Some(hit);
         }
     }
 
     None
 }
 
-fn protected_reason_against_roots(path: &Path) -> Option<&'static str> {
+fn protected_reason_against_roots(path: &Path) -> Option<(&'static str, &'static str)> {
     for &exact in EXACT_PROTECTED_SYSTEM {
         if paths_equal(path, Path::new(exact)) {
-            return Some("系统关键目录，已硬性禁止删除");
+            return Some(("PROTECTED_SYSTEM_EXACT", "系统关键目录，已硬性禁止删除"));
         }
     }
 
     for &prefix in SUBTREE_PROTECTED_SYSTEM {
         if path_starts_with(path, Path::new(prefix)) {
-            return Some("受保护的系统目录或其子项，已硬性禁止删除");
+            return Some((
+                "PROTECTED_SYSTEM_SUBTREE",
+                "受保护的系统目录或其子项，已硬性禁止删除",
+            ));
         }
     }
 
@@ -302,20 +326,20 @@ fn protected_reason_against_roots(path: &Path) -> Option<&'static str> {
         && matches!(comps.next(), Some(Component::Normal(_)))
         && comps.next().is_none()
     {
-        return Some("用户主目录，已硬性禁止删除");
+        return Some(("PROTECTED_USER_HOME", "用户主目录，已硬性禁止删除"));
     }
 
     None
 }
 
-fn protected_reason_for_home(path: &Path, home: &Path) -> Option<&'static str> {
+fn protected_reason_for_home(path: &Path, home: &Path) -> Option<(&'static str, &'static str)> {
     if paths_equal(path, home) {
-        return Some("用户主目录，已硬性禁止删除");
+        return Some(("PROTECTED_USER_HOME", "用户主目录，已硬性禁止删除"));
     }
 
     for &child in EXACT_PROTECTED_HOME_CHILDREN {
         if paths_equal(path, &home.join(child)) {
-            return Some("用户顶层关键目录，已硬性禁止删除");
+            return Some(("PROTECTED_USER_TOP_DIR", "用户顶层关键目录，已硬性禁止删除"));
         }
     }
 
@@ -393,11 +417,18 @@ fn path_to_string(path: &Path) -> String {
     }
 }
 
-fn reject(original: &str, normalized: &str, code: RejectCode, reason: &str) -> RejectedTarget {
+fn reject(
+    original: &str,
+    normalized: &str,
+    code: RejectCode,
+    reason_code: &str,
+    reason: &str,
+) -> RejectedTarget {
     RejectedTarget {
         original_path: original.to_owned(),
         normalized_path: normalized.to_owned(),
         code,
         reason: reason.to_owned(),
+        reason_code: Some(reason_code.to_owned()),
     }
 }

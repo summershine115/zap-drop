@@ -15,7 +15,20 @@ use crate::paths;
 
 pub const OPENED_PATHS_EVENT: &str = "zapdrop://opened-paths";
 pub const CLOSE_BLOCKED_EVENT: &str = "zapdrop://close-blocked";
+pub(crate) const ERR_LOCK_UNAVAILABLE: &str = "ZAPDROP_ERR:LOCK_UNAVAILABLE";
+pub(crate) const ERR_REVOKE_BLOCKED_BY_DELETE: &str = "ZAPDROP_ERR:REVOKE_BLOCKED_BY_DELETE";
+pub(crate) const ERR_DELETE_IN_PROGRESS: &str = "ZAPDROP_ERR:DELETE_IN_PROGRESS";
+pub(crate) const ERR_BATCH_EXPIRED: &str = "ZAPDROP_ERR:BATCH_EXPIRED";
+pub(crate) const ERR_JOB_ID_EXISTS: &str = "ZAPDROP_ERR:JOB_ID_EXISTS";
 const FALLBACK_SHOW_DELAY: Duration = Duration::from_millis(1500);
+
+pub(crate) fn revoke_stale_batch_err(active: u64) -> String {
+    format!("ZAPDROP_ERR:REVOKE_STALE_BATCH:{active}")
+}
+
+pub(crate) fn task_failed_err(code: &str, detail: impl std::fmt::Display) -> String {
+    format!("ZAPDROP_ERR:{code}:{detail}")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DropSource {
@@ -336,11 +349,11 @@ impl Jobs {
 
     pub(crate) fn clear_grants(&self, batch_id: u64) -> Result<(), String> {
         let Ok(mut state) = self.state.lock() else {
-            return Err("内部状态锁不可用".into());
+            return Err(ERR_LOCK_UNAVAILABLE.into());
         };
         let drops = &mut state.drops;
         if drops.deleting {
-            return Err("删除任务正在进行，无法撤销当前批次".into());
+            return Err(ERR_REVOKE_BLOCKED_BY_DELETE.into());
         }
         match drops.active_batch_id {
             None => Ok(()),
@@ -348,7 +361,7 @@ impl Jobs {
                 drops.clear_batch();
                 Ok(())
             }
-            Some(active) => Err(format!("撤销请求已过期：当前活跃批次为 {active}")),
+            Some(active) => Err(revoke_stale_batch_err(active)),
         }
     }
 
@@ -410,17 +423,17 @@ impl Jobs {
         let inspected = paths::inspect_many(&raw_paths);
 
         let Ok(mut state) = self.state.lock() else {
-            return Err("内部状态锁不可用".into());
+            return Err(ERR_LOCK_UNAVAILABLE.into());
         };
 
         if state.drops.deleting {
-            return Err("已有删除任务正在进行".into());
+            return Err(ERR_DELETE_IN_PROGRESS.into());
         }
         if state.drops.active_batch_id != Some(batch_id) {
-            return Err("批次已过期或未授权，请重新拖入目标".into());
+            return Err(ERR_BATCH_EXPIRED.into());
         }
         if state.running.contains_key(job_id) {
-            return Err("任务 ID 已存在，请重试".into());
+            return Err(ERR_JOB_ID_EXISTS.into());
         }
 
         let mut authorized_candidates: Vec<InspectedTarget> = Vec::new();
@@ -445,6 +458,7 @@ impl Jobs {
                                 normalized_path: item.target.normalized_path,
                                 code: RejectCode::InvalidPath,
                                 reason: "目标在拖入后已被替换或修改，请重新拖入".into(),
+                                reason_code: Some("TARGET_CHANGED_AFTER_DROP".into()),
                             });
                         }
                         None => {
@@ -453,6 +467,7 @@ impl Jobs {
                                 normalized_path: item.target.normalized_path,
                                 code: RejectCode::InvalidPath,
                                 reason: "该路径未获得当前批次的拖入授权".into(),
+                                reason_code: Some("UNAUTHORIZED_PATH".into()),
                             });
                         }
                     }
@@ -538,7 +553,7 @@ async fn scan_targets(
         Ok(summary)
     })
     .await
-    .map_err(|err| format!("扫描任务执行失败: {err}"))?
+    .map_err(|err| task_failed_err("SCAN_TASK_FAILED", err))?
 }
 
 #[tauri::command]
@@ -563,7 +578,7 @@ async fn delete_targets(
         Ok(summary)
     })
     .await
-    .map_err(|err| format!("删除任务执行失败: {err}"))?
+    .map_err(|err| task_failed_err("DELETE_TASK_FAILED", err))?
 }
 
 #[tauri::command]

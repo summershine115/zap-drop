@@ -79,7 +79,13 @@ impl ErrorCollector {
         }
     }
 
-    fn push(&self, path: impl Into<String>, code: impl Into<String>, message: impl Into<String>) {
+    fn push(
+        &self,
+        path: impl Into<String>,
+        code: impl Into<String>,
+        reason_code: Option<&str>,
+        message: impl Into<String>,
+    ) {
         self.count.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut items) = self.items.lock()
             && items.len() < MAX_ERROR_ITEMS
@@ -88,8 +94,14 @@ impl ErrorCollector {
                 path: path.into(),
                 code: code.into(),
                 message: message.into(),
+                reason_code: reason_code.map(str::to_owned),
             });
         }
+    }
+
+    fn push_errno(&self, path: impl Into<String>, err: rustix::io::Errno) {
+        let (code, msg) = map_errno(err);
+        self.push(path, code, Some(code), msg);
     }
 
     fn count(&self) -> u64 {
@@ -265,6 +277,7 @@ where
                         errors.push(
                             item.target.normalized_path.clone(),
                             "IO_ERROR",
+                            Some("OPEN_PARENT_FAILED"),
                             "无法打开父目录",
                         );
                         continue;
@@ -276,6 +289,7 @@ where
                                 errors.push(
                                     item.target.normalized_path.clone(),
                                     "TOCTOU_MISMATCH",
+                                    Some("TOCTOU_FILE_CHANGED"),
                                     "文件在拖入后已发生变化",
                                 );
                                 continue;
@@ -287,8 +301,7 @@ where
                             emit_progress(false);
                         }
                         Err(err) => {
-                            let (code, msg) = map_errno(err);
-                            errors.push(item.target.normalized_path.clone(), code, msg);
+                            errors.push_errno(item.target.normalized_path.clone(), err);
                         }
                     }
                 }
@@ -297,6 +310,7 @@ where
                         errors.push(
                             item.target.normalized_path.clone(),
                             "IO_ERROR",
+                            Some("OPEN_PARENT_FAILED"),
                             "无法打开父目录",
                         );
                         continue;
@@ -310,6 +324,7 @@ where
                                 errors.push(
                                     item.target.normalized_path.clone(),
                                     "TOCTOU_MISMATCH",
+                                    Some("TOCTOU_SYMLINK_CHANGED"),
                                     "符号链接在拖入后已发生变化",
                                 );
                                 continue;
@@ -318,8 +333,7 @@ where
                             emit_progress(false);
                         }
                         Err(err) => {
-                            let (code, msg) = map_errno(err);
-                            errors.push(item.target.normalized_path.clone(), code, msg);
+                            errors.push_errno(item.target.normalized_path.clone(), err);
                         }
                     }
                 }
@@ -330,6 +344,7 @@ where
                             errors.push(
                                 norm.to_string_lossy().into_owned(),
                                 "IO_ERROR",
+                                Some("OPEN_PARENT_FAILED"),
                                 "无法打开父目录",
                             );
                             return;
@@ -342,16 +357,14 @@ where
                         ) {
                             Ok(fd) => fd,
                             Err(err) => {
-                                let (code, msg) = map_errno(err);
-                                errors.push(norm.to_string_lossy().into_owned(), code, msg);
+                                errors.push_errno(norm.to_string_lossy().into_owned(), err);
                                 return;
                             }
                         };
                         let st = match fstat(&dir_fd) {
                             Ok(st) => st,
                             Err(err) => {
-                                let (code, msg) = map_errno(err);
-                                errors.push(norm.to_string_lossy().into_owned(), code, msg);
+                                errors.push_errno(norm.to_string_lossy().into_owned(), err);
                                 return;
                             }
                         };
@@ -360,6 +373,7 @@ where
                             errors.push(
                                 norm.to_string_lossy().into_owned(),
                                 "TOCTOU_MISMATCH",
+                                Some("TOCTOU_DIR_CHANGED"),
                                 "目录在拖入后已发生变化",
                             );
                             return;
@@ -437,8 +451,7 @@ fn scan_dir_recursive<'scope, F>(
     let mut dir = match Dir::read_from(&dir_fd) {
         Ok(d) => d,
         Err(err) => {
-            let (code, msg) = map_errno(err);
-            errors.push(dir_path.to_string_lossy().into_owned(), code, msg);
+            errors.push_errno(dir_path.to_string_lossy().into_owned(), err);
             return;
         }
     };
@@ -451,8 +464,7 @@ fn scan_dir_recursive<'scope, F>(
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(dir_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(dir_path.to_string_lossy().into_owned(), err);
                 break;
             }
         };
@@ -475,8 +487,7 @@ fn scan_dir_recursive<'scope, F>(
                     cached_stat = Some(st);
                 }
                 Err(err) => {
-                    let (code, msg) = map_errno(err);
-                    errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                    errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                     continue;
                 }
             }
@@ -496,8 +507,7 @@ fn scan_dir_recursive<'scope, F>(
                     None => match statat(&dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
                         Ok(st) => st.st_size as u64,
                         Err(err) => {
-                            let (code, msg) = map_errno(err);
-                            errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                            errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                             continue;
                         }
                     },
@@ -521,16 +531,14 @@ fn scan_dir_recursive<'scope, F>(
         ) {
             Ok(fd) => fd,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                 continue;
             }
         };
         let st = match fstat(&child_fd) {
             Ok(st) => st,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                 continue;
             }
         };
@@ -538,6 +546,7 @@ fn scan_dir_recursive<'scope, F>(
             errors.push(
                 child_path.to_string_lossy().into_owned(),
                 "CROSS_DEVICE",
+                Some("CROSS_DEVICE"),
                 "检测到跨文件系统挂载点，已安全跳过",
             );
             continue;
@@ -592,6 +601,7 @@ where
         errors.push(
             rej.normalized_path.clone(),
             format_reject_code(rej.code),
+            rej.reason_code.as_deref(),
             rej.reason.clone(),
         );
     }
@@ -629,6 +639,7 @@ where
             errors.push(
                 item.target.normalized_path.clone(),
                 "IO_ERROR",
+                Some("OPEN_PARENT_FAILED"),
                 "无法打开父目录",
             );
             continue;
@@ -657,6 +668,7 @@ where
                             errors.push(
                                 item.target.normalized_path.clone(),
                                 "TOCTOU_MISMATCH",
+                                Some("TOCTOU_TARGET_REPLACED"),
                                 "目标在拖入后已被替换或修改",
                             );
                             continue;
@@ -678,8 +690,7 @@ where
                         planned_items.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(err) => {
-                        let (code, msg) = map_errno(err);
-                        errors.push(item.target.normalized_path.clone(), code, msg);
+                        errors.push_errno(item.target.normalized_path.clone(), err);
                     }
                 }
             }
@@ -692,16 +703,14 @@ where
                 ) {
                     Ok(fd) => fd,
                     Err(err) => {
-                        let (code, msg) = map_errno(err);
-                        errors.push(item.target.normalized_path.clone(), code, msg);
+                        errors.push_errno(item.target.normalized_path.clone(), err);
                         continue;
                     }
                 };
                 let st = match fstat(&dir_fd) {
                     Ok(st) => st,
                     Err(err) => {
-                        let (code, msg) = map_errno(err);
-                        errors.push(item.target.normalized_path.clone(), code, msg);
+                        errors.push_errno(item.target.normalized_path.clone(), err);
                         continue;
                     }
                 };
@@ -710,6 +719,7 @@ where
                     errors.push(
                         item.target.normalized_path.clone(),
                         "TOCTOU_MISMATCH",
+                        Some("TOCTOU_DIR_REPLACED"),
                         "目录在拖入后已被替换或修改",
                     );
                     continue;
@@ -807,13 +817,13 @@ where
                 errors.push(
                     leaf.full_path.to_string_lossy().into_owned(),
                     "TOCTOU_MISMATCH",
+                    Some("TOCTOU_PARENT_CHANGED"),
                     "父目录在删除前已发生变化，已跳过删除",
                 );
                 return;
             }
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(leaf.full_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(leaf.full_path.to_string_lossy().into_owned(), err);
                 return;
             }
         }
@@ -848,9 +858,14 @@ where
 
         let dir_fd = match open_dir_chain_no_follow(&root.parent_fd, root.parent_id, chain) {
             Ok(fd) => fd,
-            Err((code, msg)) => {
+            Err((code, reason_code, msg)) => {
                 for entry in *chunk {
-                    errors.push(entry.full_path.to_string_lossy().into_owned(), code, msg);
+                    errors.push(
+                        entry.full_path.to_string_lossy().into_owned(),
+                        code,
+                        Some(reason_code),
+                        msg,
+                    );
                 }
                 return;
             }
@@ -864,15 +879,15 @@ where
                     errors.push(
                         entry.full_path.to_string_lossy().into_owned(),
                         "TOCTOU_MISMATCH",
+                        Some("TOCTOU_PARENT_CHANGED"),
                         "父目录在删除前已发生变化，已跳过删除",
                     );
                 }
                 return;
             }
             Err(err) => {
-                let (code, msg) = map_errno(err);
                 for entry in *chunk {
-                    errors.push(entry.full_path.to_string_lossy().into_owned(), code, msg);
+                    errors.push_errno(entry.full_path.to_string_lossy().into_owned(), err);
                 }
                 return;
             }
@@ -928,10 +943,11 @@ where
                                 parent_chain,
                             ) {
                                 Ok(fd) => Some(fd),
-                                Err((code, msg)) => {
+                                Err((code, reason_code, msg)) => {
                                     errors.push(
                                         node.full_path.to_string_lossy().into_owned(),
                                         code,
+                                        Some(reason_code),
                                         msg,
                                     );
                                     return;
@@ -947,13 +963,13 @@ where
                             errors.push(
                                 node.full_path.to_string_lossy().into_owned(),
                                 "TOCTOU_MISMATCH",
+                                Some("TOCTOU_PARENT_CHANGED"),
                                 "父目录在删除前已发生变化，已跳过移除",
                             );
                             return;
                         }
                         Err(err) => {
-                            let (code, msg) = map_errno(err);
-                            errors.push(node.full_path.to_string_lossy().into_owned(), code, msg);
+                            errors.push_errno(node.full_path.to_string_lossy().into_owned(), err);
                             return;
                         }
                     }
@@ -966,14 +982,14 @@ where
                                 errors.push(
                                     node.full_path.to_string_lossy().into_owned(),
                                     "TOCTOU_MISMATCH",
+                                    Some("TOCTOU_DIR_REPLACED"),
                                     "目录在删除前已被替换，已跳过移除",
                                 );
                                 return;
                             }
                         }
                         Err(err) => {
-                            let (code, msg) = map_errno(err);
-                            errors.push(node.full_path.to_string_lossy().into_owned(), code, msg);
+                            errors.push_errno(node.full_path.to_string_lossy().into_owned(), err);
                             return;
                         }
                     }
@@ -983,8 +999,7 @@ where
                             counters.dirs.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(err) => {
-                            let (code, msg) = map_errno(err);
-                            errors.push(node.full_path.to_string_lossy().into_owned(), code, msg);
+                            errors.push_errno(node.full_path.to_string_lossy().into_owned(), err);
                         }
                     }
 
@@ -1077,8 +1092,7 @@ fn plan_dir_recursive<'scope, F>(
     let mut dir = match Dir::read_from(&dir_fd) {
         Ok(d) => d,
         Err(err) => {
-            let (code, msg) = map_errno(err);
-            errors.push(dir_path.to_string_lossy().into_owned(), code, msg);
+            errors.push_errno(dir_path.to_string_lossy().into_owned(), err);
             return;
         }
     };
@@ -1092,8 +1106,7 @@ fn plan_dir_recursive<'scope, F>(
         let entry = match entry_res {
             Ok(e) => e,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(dir_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(dir_path.to_string_lossy().into_owned(), err);
                 break;
             }
         };
@@ -1116,8 +1129,7 @@ fn plan_dir_recursive<'scope, F>(
         let st = match statat(&dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                 continue;
             }
         };
@@ -1167,16 +1179,14 @@ fn plan_dir_recursive<'scope, F>(
         ) {
             Ok(fd) => fd,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                 continue;
             }
         };
         let st = match fstat(&child_fd) {
             Ok(st) => st,
             Err(err) => {
-                let (code, msg) = map_errno(err);
-                errors.push(child_path.to_string_lossy().into_owned(), code, msg);
+                errors.push_errno(child_path.to_string_lossy().into_owned(), err);
                 continue;
             }
         };
@@ -1184,6 +1194,7 @@ fn plan_dir_recursive<'scope, F>(
             errors.push(
                 child_path.to_string_lossy().into_owned(),
                 "CROSS_DEVICE",
+                Some("CROSS_DEVICE"),
                 "检测到跨文件系统挂载点，已安全跳过",
             );
             continue;
@@ -1250,14 +1261,14 @@ fn unlink_verified_entry(
                 errors.push(
                     full_path.to_string_lossy().into_owned(),
                     "TOCTOU_MISMATCH",
+                    Some("TOCTOU_FILE_REPLACED"),
                     "文件在删除前已被替换，已跳过删除",
                 );
                 return;
             }
         }
         Err(err) => {
-            let (code, msg) = map_errno(err);
-            errors.push(full_path.to_string_lossy().into_owned(), code, msg);
+            errors.push_errno(full_path.to_string_lossy().into_owned(), err);
             return;
         }
     }
@@ -1275,8 +1286,7 @@ fn unlink_verified_entry(
             }
         },
         Err(err) => {
-            let (code, msg) = map_errno(err);
-            errors.push(full_path.to_string_lossy().into_owned(), code, msg);
+            errors.push_errno(full_path.to_string_lossy().into_owned(), err);
         }
     }
 }
@@ -1303,30 +1313,55 @@ fn open_dir_chain_no_follow(
     root_parent_fd: &OwnedFd,
     root_parent_id: FileId,
     chain: &[(CString, FileId)],
-) -> Result<OwnedFd, (&'static str, &'static str)> {
-    let root_st = fstat(root_parent_fd).map_err(map_errno)?;
+) -> Result<OwnedFd, (&'static str, &'static str, &'static str)> {
+    let root_st = match fstat(root_parent_fd) {
+        Ok(st) => st,
+        Err(err) => {
+            let (code, msg) = map_errno(err);
+            return Err((code, code, msg));
+        }
+    };
     if file_id_from_stat(&root_st) != root_parent_id {
-        return Err(("TOCTOU_MISMATCH", "根父目录在删除前已发生变化"));
+        return Err((
+            "TOCTOU_MISMATCH",
+            "TOCTOU_ROOT_PARENT_CHANGED",
+            "根父目录在删除前已发生变化",
+        ));
     }
 
     let mut current: Option<OwnedFd> = None;
     for (name, expected_id) in chain {
         let parent = current.as_ref().unwrap_or(root_parent_fd);
-        let next = openat(
+        let next = match openat(
             parent,
             name.as_c_str(),
             OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
-        )
-        .map_err(map_errno)?;
-        let st = fstat(&next).map_err(map_errno)?;
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let (code, msg) = map_errno(err);
+                return Err((code, code, msg));
+            }
+        };
+        let st = match fstat(&next) {
+            Ok(st) => st,
+            Err(err) => {
+                let (code, msg) = map_errno(err);
+                return Err((code, code, msg));
+            }
+        };
         if file_id_from_stat(&st) != *expected_id {
-            return Err(("TOCTOU_MISMATCH", "目录链在删除前已被替换"));
+            return Err((
+                "TOCTOU_MISMATCH",
+                "TOCTOU_DIR_CHAIN_REPLACED",
+                "目录链在删除前已被替换",
+            ));
         }
         current = Some(next);
     }
 
-    current.ok_or(("INVALID_PATH", "目录链为空"))
+    current.ok_or(("INVALID_PATH", "EMPTY_DIR_CHAIN", "目录链为空"))
 }
 
 fn file_id_from_stat(st: &Stat) -> FileId {

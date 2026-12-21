@@ -217,6 +217,7 @@ fn caps_failed_items_at_200_and_reports_total_count() {
             normalized_path: format!("/tmp/fake-{i}"),
             code: RejectCode::NotFound,
             reason: "not found".into(),
+            reason_code: Some("NOT_FOUND".into()),
         });
     }
 
@@ -257,6 +258,13 @@ fn partial_failure_permission_denied_continues_deleting_siblings() {
     let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
 
     assert!(summary.failed_count >= 1);
+    assert!(
+        summary
+            .failed_items
+            .iter()
+            .any(|e| e.code == "PERMISSION_DENIED"
+                && e.reason_code.as_deref() == Some("PERMISSION_DENIED"))
+    );
     assert!(!writable.exists());
     assert!(locked.join("protected.txt").exists());
 }
@@ -281,6 +289,10 @@ fn detects_toctou_replacement_and_skips_deletion() {
     assert_eq!(summary.deleted_items, 0);
     assert!(summary.failed_count >= 1);
     assert_eq!(summary.failed_items[0].code, "TOCTOU_MISMATCH");
+    assert_eq!(
+        summary.failed_items[0].reason_code.as_deref(),
+        Some("TOCTOU_TARGET_REPLACED")
+    );
     assert!(target.exists());
     assert_eq!(fs::read(&target).unwrap(), b"replacement");
 }
@@ -1025,12 +1037,14 @@ fn delete_targets_skips_duplicate_or_nested_rejected_entries() {
             normalized_path: "/tmp/dup".into(),
             code: RejectCode::DuplicateOrNested,
             reason: "dup".into(),
+            reason_code: Some("DUPLICATE_PATH".into()),
         },
         crate::model::RejectedTarget {
             original_path: "/tmp/missing".into(),
             normalized_path: "/tmp/missing".into(),
             code: RejectCode::NotFound,
             reason: "missing".into(),
+            reason_code: Some("NOT_FOUND".into()),
         },
     ];
     let mixed_sum = engine::delete_targets(
@@ -1043,4 +1057,455 @@ fn delete_targets_skips_duplicate_or_nested_rejected_entries() {
     assert_eq!(mixed_sum.failed_count, 1);
     assert_eq!(mixed_sum.failed_items.len(), 1);
     assert_eq!(mixed_sum.failed_items[0].code, "NOT_FOUND");
+    assert_eq!(
+        mixed_sum.failed_items[0].reason_code.as_deref(),
+        Some("NOT_FOUND")
+    );
+}
+
+fn is_root_user() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+#[test]
+fn rejected_target_and_item_error_reason_code_json_contract() {
+    let with_code = crate::model::RejectedTarget {
+        original_path: "/System".into(),
+        normalized_path: "/System".into(),
+        code: RejectCode::ProtectedPath,
+        reason: "protected".into(),
+        reason_code: Some("PROTECTED_SYSTEM_SUBTREE".into()),
+    };
+    let val = serde_json::to_value(&with_code).unwrap();
+    assert_eq!(val["code"], "PROTECTED_PATH");
+    assert_eq!(val["reason"], "protected");
+    assert_eq!(val["reasonCode"], "PROTECTED_SYSTEM_SUBTREE");
+
+    let without_code = crate::model::RejectedTarget {
+        reason_code: None,
+        ..with_code
+    };
+    let val = serde_json::to_value(&without_code).unwrap();
+    assert!(val.get("reasonCode").is_none());
+
+    let item = crate::model::ItemError {
+        path: "/tmp/x".into(),
+        code: "TOCTOU_MISMATCH".into(),
+        message: "msg".into(),
+        reason_code: Some("TOCTOU_FILE_CHANGED".into()),
+    };
+    let val = serde_json::to_value(&item).unwrap();
+    assert_eq!(val["code"], "TOCTOU_MISMATCH");
+    assert_eq!(val["reasonCode"], "TOCTOU_FILE_CHANGED");
+
+    let item_without = crate::model::ItemError {
+        reason_code: None,
+        ..item
+    };
+    let val = serde_json::to_value(&item_without).unwrap();
+    assert!(val.get("reasonCode").is_none());
+}
+
+#[test]
+fn path_rejection_reason_codes_are_stable() {
+    for raw in ["", "/tmp/zapdrop\0null"] {
+        let rej = paths::inspect_path(raw).unwrap_err();
+        assert_eq!(rej.code, RejectCode::InvalidPath);
+        assert_eq!(rej.reason_code.as_deref(), Some("EMPTY_OR_NULL_PATH"));
+    }
+
+    let rel = paths::inspect_path("relative/file.txt").unwrap_err();
+    assert_eq!(rel.code, RejectCode::InvalidPath);
+    assert_eq!(rel.reason_code.as_deref(), Some("RELATIVE_PATH"));
+
+    let trav = paths::inspect_path("/tmp/foo/../bar").unwrap_err();
+    assert_eq!(trav.code, RejectCode::InvalidPath);
+    assert_eq!(trav.reason_code.as_deref(), Some("PARENT_DIR_TRAVERSAL"));
+
+    let exact = paths::inspect_path("/").unwrap_err();
+    assert_eq!(exact.code, RejectCode::ProtectedPath);
+    assert_eq!(exact.reason_code.as_deref(), Some("PROTECTED_SYSTEM_EXACT"));
+
+    let exact_app = paths::inspect_path("/Applications").unwrap_err();
+    assert_eq!(
+        exact_app.reason_code.as_deref(),
+        Some("PROTECTED_SYSTEM_EXACT")
+    );
+
+    let subtree = paths::inspect_path("/System/Library").unwrap_err();
+    assert_eq!(subtree.code, RejectCode::ProtectedPath);
+    assert_eq!(
+        subtree.reason_code.as_deref(),
+        Some("PROTECTED_SYSTEM_SUBTREE")
+    );
+
+    let user_home = paths::inspect_path("/Users/someone").unwrap_err();
+    assert_eq!(user_home.code, RejectCode::ProtectedPath);
+    assert_eq!(
+        user_home.reason_code.as_deref(),
+        Some("PROTECTED_USER_HOME")
+    );
+
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        let h = Path::new(&home);
+        let home_str = h.to_string_lossy().into_owned();
+        let home_rej = paths::inspect_path(&home_str).unwrap_err();
+        assert_eq!(home_rej.reason_code.as_deref(), Some("PROTECTED_USER_HOME"));
+        let top_str = h.join("Desktop").to_string_lossy().into_owned();
+        let top_rej = paths::inspect_path(&top_str).unwrap_err();
+        assert_eq!(
+            top_rej.reason_code.as_deref(),
+            Some("PROTECTED_USER_TOP_DIR")
+        );
+    }
+
+    let missing = format!("/tmp/zapdrop-missing-reason-code-{}", std::process::id());
+    let missing_rej = paths::inspect_path(&missing).unwrap_err();
+    assert_eq!(missing_rej.code, RejectCode::NotFound);
+    assert_eq!(missing_rej.reason_code.as_deref(), Some("NOT_FOUND"));
+}
+
+#[test]
+fn path_inspection_reason_codes_cover_metadata_and_special_files() {
+    let dir = TempDir::new().unwrap();
+
+    let plain = dir.path().join("plain.txt");
+    fs::write(&plain, b"x").unwrap();
+    let child_of_file = plain.join("child");
+    let rej = paths::inspect_path(child_of_file.to_str().unwrap()).unwrap_err();
+    assert_eq!(rej.code, RejectCode::InvalidPath);
+    assert_eq!(rej.reason_code.as_deref(), Some("METADATA_UNREADABLE"));
+
+    let sock = dir.path().join("sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let rej = paths::inspect_path(sock.to_str().unwrap()).unwrap_err();
+    assert_eq!(rej.code, RejectCode::InvalidPath);
+    assert_eq!(rej.reason_code.as_deref(), Some("SPECIAL_FILE_UNSUPPORTED"));
+    drop(listener);
+
+    if !is_root_user() {
+        let locked = dir.path().join("locked");
+        let child = locked.join("child.txt");
+        fs::create_dir(&locked).unwrap();
+        fs::write(&child, b"hidden").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let rej = paths::inspect_path(child.to_str().unwrap()).unwrap_err();
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        assert_eq!(rej.code, RejectCode::InvalidPath);
+        assert_eq!(
+            rej.reason_code.as_deref(),
+            Some("METADATA_PERMISSION_DENIED")
+        );
+    }
+}
+
+#[test]
+fn duplicate_and_nested_rejections_use_stable_reason_codes() {
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("parent");
+    let child = parent.join("child.txt");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&child, b"x").unwrap();
+
+    let parent_str = parent.to_string_lossy().into_owned();
+    let child_str = child.to_string_lossy().into_owned();
+    let result = paths::validate_paths(&[parent_str.clone(), parent_str, child_str]);
+    assert_eq!(result.accepted.len(), 1);
+    assert_eq!(result.rejected.len(), 2);
+    assert!(
+        result
+            .rejected
+            .iter()
+            .all(|r| r.code == RejectCode::DuplicateOrNested)
+    );
+    let codes: Vec<Option<&str>> = result
+        .rejected
+        .iter()
+        .map(|r| r.reason_code.as_deref())
+        .collect();
+    assert!(codes.contains(&Some("DUPLICATE_PATH")));
+    assert!(codes.contains(&Some("NESTED_IN_PARENT")));
+}
+
+#[test]
+fn authorization_rejections_use_stable_reason_codes() {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let c = dir.path().join("c.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+    fs::write(&c, b"c").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    let _ = jobs.register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()]);
+
+    // Replace `a` after it was granted.
+    fs::remove_file(&a).unwrap();
+    fs::write(&a, b"a-new").unwrap();
+
+    let o2 = jobs
+        .register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+    let (accepted, rejected, _) = jobs
+        .begin_scan(
+            "scan-reason-codes",
+            o2.batch.batch_id,
+            vec![
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+                c.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    jobs.finish_job("scan-reason-codes", false);
+
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].target.name, "b.txt");
+    assert_eq!(rejected.len(), 2);
+
+    let stale = rejected
+        .iter()
+        .find(|r| r.normalized_path.ends_with("/a.txt"))
+        .unwrap();
+    assert_eq!(stale.code, RejectCode::InvalidPath);
+    assert_eq!(
+        stale.reason_code.as_deref(),
+        Some("TARGET_CHANGED_AFTER_DROP")
+    );
+
+    let unauthorized = rejected
+        .iter()
+        .find(|r| r.normalized_path.ends_with("/c.txt"))
+        .unwrap();
+    assert_eq!(unauthorized.code, RejectCode::InvalidPath);
+    assert_eq!(
+        unauthorized.reason_code.as_deref(),
+        Some("UNAUTHORIZED_PATH")
+    );
+}
+
+#[test]
+fn scan_errors_report_stable_reason_codes() {
+    let dir = TempDir::new().unwrap();
+
+    let file = dir.path().join("changed.txt");
+    fs::write(&file, b"old").unwrap();
+    let file_inspected = paths::inspect_path(file.to_str().unwrap()).unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, b"new").unwrap();
+
+    let link = dir.path().join("changed-link");
+    symlink(&file, &link).unwrap();
+    let link_inspected = paths::inspect_path(link.to_str().unwrap()).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(dir.path(), &link).unwrap();
+
+    let target_dir = dir.path().join("changed-dir");
+    fs::create_dir(&target_dir).unwrap();
+    let dir_inspected = paths::inspect_path(target_dir.to_str().unwrap()).unwrap();
+    fs::remove_dir(&target_dir).unwrap();
+    fs::create_dir(&target_dir).unwrap();
+
+    let removed_parent = dir.path().join("removed-parent");
+    fs::create_dir(&removed_parent).unwrap();
+    let orphan = removed_parent.join("orphan.txt");
+    fs::write(&orphan, b"x").unwrap();
+    let orphan_inspected = paths::inspect_path(orphan.to_str().unwrap()).unwrap();
+    fs::remove_dir_all(&removed_parent).unwrap();
+
+    let file_path = file.to_string_lossy().into_owned();
+    let link_path = link.to_string_lossy().into_owned();
+    let dir_path = target_dir.to_string_lossy().into_owned();
+    let orphan_path = orphan.to_string_lossy().into_owned();
+
+    let inspected = vec![
+        file_inspected,
+        link_inspected,
+        dir_inspected,
+        orphan_inspected,
+    ];
+    let cancel = AtomicBool::new(false);
+    let summary = engine::scan_targets("scan-reason-codes", &inspected, vec![], &cancel, |_| {});
+
+    assert_eq!(summary.scan_error_count, 4);
+    let by_path: std::collections::HashMap<&str, &crate::model::ItemError> = summary
+        .scan_errors
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+
+    let file_err = by_path.get(file_path.as_str()).unwrap();
+    assert_eq!(file_err.code, "TOCTOU_MISMATCH");
+    assert_eq!(file_err.reason_code.as_deref(), Some("TOCTOU_FILE_CHANGED"));
+
+    let link_err = by_path.get(link_path.as_str()).unwrap();
+    assert_eq!(link_err.code, "TOCTOU_MISMATCH");
+    assert_eq!(
+        link_err.reason_code.as_deref(),
+        Some("TOCTOU_SYMLINK_CHANGED")
+    );
+
+    let dir_err = by_path.get(dir_path.as_str()).unwrap();
+    assert_eq!(dir_err.code, "TOCTOU_MISMATCH");
+    assert_eq!(dir_err.reason_code.as_deref(), Some("TOCTOU_DIR_CHANGED"));
+
+    let orphan_err = by_path.get(orphan_path.as_str()).unwrap();
+    assert_eq!(orphan_err.code, "IO_ERROR");
+    assert_eq!(
+        orphan_err.reason_code.as_deref(),
+        Some("OPEN_PARENT_FAILED")
+    );
+}
+
+#[test]
+fn delete_errors_report_stable_reason_codes() {
+    let dir = TempDir::new().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let replaced_dir = dir.path().join("replaced-dir");
+    fs::create_dir(&replaced_dir).unwrap();
+    fs::write(replaced_dir.join("old.txt"), b"old").unwrap();
+    let replaced_inspected = paths::inspect_path(replaced_dir.to_str().unwrap()).unwrap();
+    fs::remove_dir_all(&replaced_dir).unwrap();
+    fs::create_dir(&replaced_dir).unwrap();
+    fs::write(replaced_dir.join("fresh.txt"), b"fresh").unwrap();
+
+    let sum = engine::delete_targets(
+        "del-replaced-dir",
+        &[replaced_inspected],
+        vec![],
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(sum.deleted_items, 0);
+    assert_eq!(sum.failed_count, 1);
+    assert_eq!(sum.failed_items[0].code, "TOCTOU_MISMATCH");
+    assert_eq!(
+        sum.failed_items[0].reason_code.as_deref(),
+        Some("TOCTOU_DIR_REPLACED")
+    );
+    assert!(replaced_dir.join("fresh.txt").exists());
+
+    let removed_parent = dir.path().join("removed-parent");
+    fs::create_dir(&removed_parent).unwrap();
+    let orphan = removed_parent.join("orphan.txt");
+    fs::write(&orphan, b"x").unwrap();
+    let orphan_inspected = paths::inspect_path(orphan.to_str().unwrap()).unwrap();
+    fs::remove_dir_all(&removed_parent).unwrap();
+
+    let sum = engine::delete_targets("del-orphan", &[orphan_inspected], vec![], &cancel, |_| {});
+    assert_eq!(sum.deleted_items, 0);
+    assert_eq!(sum.failed_count, 1);
+    assert_eq!(sum.failed_items[0].code, "IO_ERROR");
+    assert_eq!(
+        sum.failed_items[0].reason_code.as_deref(),
+        Some("OPEN_PARENT_FAILED")
+    );
+
+    // Pre-rejected items pass through the original validation reason_code.
+    let rej = paths::inspect_path("/System").unwrap_err();
+    assert_eq!(rej.reason_code.as_deref(), Some("PROTECTED_SYSTEM_SUBTREE"));
+    let sum = engine::delete_targets("del-passthrough", &[], vec![rej], &cancel, |_| {});
+    assert_eq!(sum.failed_count, 1);
+    assert_eq!(sum.failed_items[0].code, "PROTECTED_PATH");
+    assert_eq!(
+        sum.failed_items[0].reason_code.as_deref(),
+        Some("PROTECTED_SYSTEM_SUBTREE")
+    );
+}
+
+#[test]
+fn command_errors_use_zapdrop_err_prefix() {
+    assert_eq!(
+        crate::app::ERR_LOCK_UNAVAILABLE,
+        "ZAPDROP_ERR:LOCK_UNAVAILABLE"
+    );
+    assert_eq!(
+        crate::app::ERR_REVOKE_BLOCKED_BY_DELETE,
+        "ZAPDROP_ERR:REVOKE_BLOCKED_BY_DELETE"
+    );
+    assert_eq!(
+        crate::app::ERR_DELETE_IN_PROGRESS,
+        "ZAPDROP_ERR:DELETE_IN_PROGRESS"
+    );
+    assert_eq!(crate::app::ERR_BATCH_EXPIRED, "ZAPDROP_ERR:BATCH_EXPIRED");
+    assert_eq!(crate::app::ERR_JOB_ID_EXISTS, "ZAPDROP_ERR:JOB_ID_EXISTS");
+    assert_eq!(
+        crate::app::revoke_stale_batch_err(7),
+        "ZAPDROP_ERR:REVOKE_STALE_BATCH:7"
+    );
+    assert_eq!(
+        crate::app::task_failed_err("SCAN_TASK_FAILED", "boom"),
+        "ZAPDROP_ERR:SCAN_TASK_FAILED:boom"
+    );
+    assert_eq!(
+        crate::app::task_failed_err("DELETE_TASK_FAILED", "boom"),
+        "ZAPDROP_ERR:DELETE_TASK_FAILED:boom"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+
+    let jobs = Jobs::new();
+    let _ = jobs.take_pending();
+    let o1 = jobs
+        .register_drop(DropSource::Window, vec![a.to_string_lossy().into_owned()])
+        .unwrap();
+    let o2 = jobs
+        .register_drop(DropSource::Window, vec![b.to_string_lossy().into_owned()])
+        .unwrap();
+
+    assert_eq!(
+        jobs.clear_grants(o1.batch.batch_id).unwrap_err(),
+        format!("ZAPDROP_ERR:REVOKE_STALE_BATCH:{}", o2.batch.batch_id)
+    );
+    assert_eq!(
+        jobs.begin_scan("wrong-batch", 999, vec![]).unwrap_err(),
+        "ZAPDROP_ERR:BATCH_EXPIRED"
+    );
+
+    let _job = jobs
+        .begin_scan("dup-job", o2.batch.batch_id, o2.batch.paths.clone())
+        .unwrap();
+    assert_eq!(
+        jobs.begin_scan("dup-job", o2.batch.batch_id, o2.batch.paths.clone())
+            .unwrap_err(),
+        "ZAPDROP_ERR:JOB_ID_EXISTS"
+    );
+    jobs.finish_job("dup-job", false);
+
+    let _del = jobs
+        .begin_delete("del-job", o2.batch.batch_id, o2.batch.paths.clone())
+        .unwrap();
+    assert_eq!(
+        jobs.clear_grants(o2.batch.batch_id).unwrap_err(),
+        "ZAPDROP_ERR:REVOKE_BLOCKED_BY_DELETE"
+    );
+    assert_eq!(
+        jobs.begin_scan("during-delete", o2.batch.batch_id, o2.batch.paths.clone())
+            .unwrap_err(),
+        "ZAPDROP_ERR:DELETE_IN_PROGRESS"
+    );
+    assert_eq!(
+        jobs.begin_delete("during-delete", o2.batch.batch_id, o2.batch.paths.clone())
+            .unwrap_err(),
+        "ZAPDROP_ERR:DELETE_IN_PROGRESS"
+    );
+    jobs.finish_job("del-job", true);
+    assert_eq!(
+        jobs.begin_scan("after-delete", o2.batch.batch_id, o2.batch.paths)
+            .unwrap_err(),
+        "ZAPDROP_ERR:BATCH_EXPIRED"
+    );
 }
