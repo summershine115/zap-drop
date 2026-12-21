@@ -8,6 +8,7 @@
     <img alt="Tauri" src="https://img.shields.io/badge/Tauri-v2-24C8DB" />
     <img alt="Rust" src="https://img.shields.io/badge/Rust-edition%202024-DEA584" />
     <img alt="React" src="https://img.shields.io/badge/React-19-61DAFB" />
+    <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" /></a>
   </p>
 </div>
 
@@ -168,3 +169,9 @@ pnpm build
 ├── docs/assets/                   # README 配图（Excalidraw 源文件与界面截图）
 └── docs/agents/                   # 项目协作与议题跟踪约定
 ```
+
+## 许可协议
+
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE License）](LICENSE)：以 MIT 式条款授予任何人使用、复制、修改、合并、发布、分发、再许可和出售本项目的权利，但明确排除 **Anthropic, PBC** 及其关联方、代表其行事的个人 / 承包商，以及其爬虫、训练与评估流程、产品和内部研究模型，并保留全部文本与数据挖掘权利。
+
+该协议属于 source-available，并非 OSI 认可的开源协议；它仅适用于本项目拥有版权的原创内容，第三方依赖仍遵循各自许可证。协议定义与原文说明见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。

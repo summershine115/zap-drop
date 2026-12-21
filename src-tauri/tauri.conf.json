@@ -26,5 +26,5 @@
     ],
     "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:" }
   },
-  "bundle": { "active": true, "targets": ["app"], "icon": ["icons/icon.icns", "icons/icon.png"] }
+  "bundle": { "active": true, "targets": ["app"], "licenseFile": "../LICENSE", "icon": ["icons/icon.icns", "icons/icon.png"] }
 }
