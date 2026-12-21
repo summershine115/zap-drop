@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import type { ScanProgress } from "../types/ipc";
 import {
   formatBreakdown,
@@ -19,6 +20,7 @@ export function ScanningView({
   cancelling,
   onCancel,
 }: ScanningViewProps) {
+  const { locale, t } = useI18n();
   const scannedItems = progress?.scannedItems ?? 0;
   const totalBytes = progress?.totalBytes ?? 0;
   const elapsedMs = progress?.elapsedMs ?? 0;
@@ -27,46 +29,47 @@ export function ScanningView({
         progress.scannedFiles,
         progress.scannedDirs,
         progress.scannedSymlinks,
+        locale,
       )
-    : `共 ${formatCount(pathCount)} 个顶层输入`;
+    : t.scanning.metricTopLevel(pathCount);
 
   return (
-    <section className="view scanning-view" aria-label="正在扫描目标">
+    <section className="view scanning-view" aria-label={t.scanning.ariaLabel}>
       <div className="scroll-panel">
         <div className="status-hero">
           <div
             className="spinner"
             role="progressbar"
-            aria-label="正在扫描目标"
+            aria-label={t.scanning.ariaLabel}
           />
           <div className="status-hero-text">
-            <h2 className="view-title">正在安全校验与清点目标…</h2>
-            <p className="view-subtitle">
-              不跟随符号链接 · 正在统计 {formatCount(pathCount)} 个待检路径
-            </p>
+            <h2 className="view-title">{t.scanning.title}</h2>
+            <p className="view-subtitle">{t.scanning.subtitle(pathCount)}</p>
           </div>
         </div>
 
         <div className="metrics-grid">
           <div className="metric-card">
-            <span className="metric-label">已扫描项数</span>
-            <strong className="metric-value">{formatCount(scannedItems)}</strong>
+            <span className="metric-label">{t.scanning.metricScanned}</span>
+            <strong className="metric-value">
+              {formatCount(scannedItems, locale)}
+            </strong>
             <span className="metric-sub">{breakdown}</span>
           </div>
           <div className="metric-card">
-            <span className="metric-label">逻辑体积（估算）</span>
+            <span className="metric-label">{t.scanning.metricSize}</span>
             <strong className="metric-value">{formatBytes(totalBytes)}</strong>
-            <span className="metric-sub">已用时 {formatDuration(elapsedMs)}</span>
+            <span className="metric-sub">
+              {t.scanning.metricElapsed(formatDuration(elapsedMs))}
+            </span>
           </div>
         </div>
 
-        <p className="logic-size-note">
-          扫描过程保持只读，不会修改或删除任何文件；可继续拖入更多项目自动合并。
-        </p>
+        <p className="logic-size-note">{t.scanning.readOnlyNote}</p>
       </div>
 
       <footer className="view-footer">
-        <span className="footer-note">按 Esc 可随时中止扫描</span>
+        <span className="footer-note">{t.scanning.footerNote}</span>
         <div className="footer-actions">
           <button
             type="button"
@@ -74,7 +77,7 @@ export function ScanningView({
             disabled={cancelling}
             onClick={onCancel}
           >
-            <span>{cancelling ? "正在取消…" : "取消扫描"}</span>
+            <span>{cancelling ? t.scanning.cancelling : t.scanning.cancel}</span>
             {!cancelling && <kbd className="kbd">Esc</kbd>}
           </button>
         </div>

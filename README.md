@@ -79,7 +79,8 @@
 - `App.tsx`：视图状态机（`idle → scanning → confirm → deleting → result`，取消或撤销时进入 `revoking`）、批次累加与快捷键。
 - `services/zapdrop.ts`：封装 `invoke` 命令、Tauri 事件监听与 `Channel` 进度接收。
 - `components/`：`DropzoneView`、`ScanningView`、`ConfirmView`、`DeletingView`、`ResultView`、`RevokingView`。
-- `utils/` 与 `types/ipc.ts`：格式化、键盘交互工具，以及与 Rust 侧对齐的 IPC 类型。
+- `i18n/`：零依赖类型安全的中英双语词典（`zh-CN` / `en`）、系统语言检测、`localStorage` 持久化与实时切换。
+- `utils/` 与 `types/ipc.ts`：格式化、错误码本地化、键盘交互工具，以及与 Rust 侧对齐的 IPC 类型。
 
 **IPC**：前端通过 `invoke` 调用 `take_pending_paths`、`validate_paths`、`scan_targets`、`delete_targets`、`cancel_job`、`clear_grants`、`show_main_window`；后端通过 `Channel` 回传扫描 / 删除进度，用 `zapdrop://opened-paths` 与 `zapdrop://close-blocked` 事件通知前端。
 
@@ -97,6 +98,8 @@
   只处理显式拖入、且 `(dev, ino)` 与授权时一致的路径。删除进行中禁止关闭窗口；其他状态下关闭窗口会取消运行中的扫描并清空授权。
 - **键盘顺手**
   确认页按 `Enter` 确认删除、按 `Escape` 取消并撤销授权；扫描或删除中按 `Escape` 取消当前任务。
+- **中英双语切换（默认跟随系统语言）**
+  界面文案、提示与后端错误原因支持 `zh-CN` / `en` 双语，默认跟随系统语言（`zh*` → 中文，其余 → 英文）；点击标题栏右上角 `中 / EN` 可即时切换且不丢失当前批次状态，手动选择会通过 `localStorage` 持久化。
 
 ## 安全底线
 
@@ -143,6 +146,8 @@ ZapDrop 的删除不走废纸篓，所以「该拦的必须拦住」写在引擎
 | 已处理体积（逻辑） | 390,000 B | 未单独统计 |
 | 失败项 / 残留 | 0 失败 / `remaining=0` | `rm_remaining=False` |
 | 吞吐（引擎统计） | 约 24,546 项/秒 | 未单独统计 |
+
+以下为脚本关键输出节选：
 
 ```text
 Generating 30000 files across 100 directories in each /tmp bench root...
@@ -193,9 +198,10 @@ pnpm build
 ├── src/                           # React + TypeScript 前端
 │   ├── App.tsx                    # 视图状态机、拖入批次、IPC 事件与快捷键
 │   ├── components/                # 拖放、扫描、确认、删除、结果、撤销等视图
+│   ├── i18n/                      # 中英双语词典（zh-CN / en）与语言切换上下文
 │   ├── services/zapdrop.ts        # Tauri invoke / event / Channel 封装
 │   ├── types/ipc.ts               # 前后端 IPC 数据结构
-│   ├── utils/                     # 格式化与键盘交互工具
+│   ├── utils/                     # 格式化、错误码本地化与键盘交互工具
 │   ├── styles/app.css             # 界面样式
 │   └── __tests__/                 # Vitest 前端回归测试
 ├── src-tauri/                     # Tauri v2 + Rust 后端

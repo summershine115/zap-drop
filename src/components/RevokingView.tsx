@@ -1,32 +1,38 @@
+import { useI18n, type RevocationReasonKey } from "../i18n";
+import { formatErrorMessage } from "../utils/format";
 import { AlertCircleIcon } from "./Icons";
 
 interface RevokingViewProps {
   status: "pending" | "failed";
-  reason: string;
-  errorMessage: string | null;
+  reasonKey: RevocationReasonKey;
+  rawError: string | null;
   onRetryRevoke: () => void;
   onCloseWindow: () => void;
 }
 
 export function RevokingView({
   status,
-  reason,
-  errorMessage,
+  reasonKey,
+  rawError,
   onRetryRevoke,
   onCloseWindow,
 }: RevokingViewProps) {
+  const { locale, t } = useI18n();
   const isPending = status === "pending";
+  const errorMessage = rawError ? formatErrorMessage(rawError, locale) : null;
 
   return (
-    <section className="view revoking-view" aria-label="撤销拖入授权">
+    <section className="view revoking-view" aria-label={t.revoking.ariaLabel}>
       <div className="scroll-panel">
-        <div className={`result-hero ${isPending ? "tone-warning" : "tone-danger"}`}>
+        <div
+          className={`result-hero ${isPending ? "tone-warning" : "tone-danger"}`}
+        >
           <div className="result-hero-icon-wrap" aria-hidden="true">
             {isPending ? (
               <div
                 className="spinner"
                 role="progressbar"
-                aria-label="正在撤销拖入授权"
+                aria-label={t.revoking.progressAriaLabel}
               />
             ) : (
               <AlertCircleIcon className="result-hero-icon" />
@@ -34,12 +40,12 @@ export function RevokingView({
           </div>
           <div className="result-hero-text">
             <h2 className="view-title">
-              {isPending ? "正在撤销拖入授权…" : "撤销拖入授权失败"}
+              {isPending ? t.revoking.titlePending : t.revoking.titleFailed}
             </h2>
             <p className="view-subtitle">
               {isPending
-                ? reason
-                : "旧批次授权尚未确认撤销，当前无法进入新的删除确认。请重试撤销授权后再重新拖入项目。"}
+                ? t.revoking.reasons[reasonKey]
+                : t.revoking.subtitleFailed}
             </p>
           </div>
         </div>
@@ -58,16 +64,12 @@ export function RevokingView({
           className="btn btn-secondary"
           onClick={onCloseWindow}
         >
-          关闭窗口
+          {t.revoking.closeWindow}
         </button>
         <div className="footer-actions">
           {isPending ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled
-            >
-              撤销中…
+            <button type="button" className="btn btn-primary" disabled>
+              {t.revoking.revoking}
             </button>
           ) : (
             <button
@@ -75,7 +77,7 @@ export function RevokingView({
               className="btn btn-primary"
               onClick={onRetryRevoke}
             >
-              重试撤销授权
+              {t.revoking.retryRevoke}
             </button>
           )}
         </div>

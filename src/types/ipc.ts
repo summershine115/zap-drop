@@ -27,6 +27,7 @@ export interface RejectedTarget {
   normalizedPath: string;
   code: RejectionCode;
   reason: string;
+  reasonCode?: string;
 }
 
 export interface ValidationResult {
@@ -38,6 +39,7 @@ export interface ItemError {
   path: string;
   code: string;
   message: string;
+  reasonCode?: string;
 }
 
 export interface ScanProgress {

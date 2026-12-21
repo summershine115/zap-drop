@@ -39,15 +39,15 @@ Drop files or folders onto the **app window** or directly onto the **ZapDrop ico
 > ZapDrop unlinks entries directly with `unlinkat`. **Deletion is irreversible**, and it does not perform SSD overwrites. Use it only on files you are sure you want to delete.
 
 > [!NOTE]
-> No Full Disk Access is required. ZapDrop only touches paths you explicitly drop; it scans read-only first and deletes only after your confirmation; critical directories and system paths are hard-blocked; symbolic links are never followed during deletion.
+> No Full Disk Access is required; never traverses unrelated directories; ZapDrop only touches paths you explicitly drop; it scans read-only first and deletes only after your confirmation; critical directories and system paths are hard-blocked; symbolic links are never followed during deletion.
 
 ## UI preview
 
 | Drop | Confirm |
 | :---: | :---: |
-| <img src="docs/assets/ui-dropzone.png" width="360" alt="Drop screen: drop files or folders here" /> | <img src="docs/assets/ui-confirm.png" width="360" alt="Confirmation screen: pending item count, logical size, symlink notice, and list of targets to delete" /> |
+| <img src="docs/assets/ui-dropzone-en.png" width="360" alt="Drop screen: drop files or folders here" /> | <img src="docs/assets/ui-confirm-en.png" width="360" alt="Confirmation screen: pending item count, logical size, symlink notice, and list of targets to delete" /> |
 | **Drop**: drag onto the window or the Dock icon | **Confirm**: item count, size, and blocked paths at a glance |
-| <img src="docs/assets/ui-deleting.png" width="360" alt="Deleting screen: progress bar, deleted item count, live speed, and elapsed time" /> | <img src="docs/assets/ui-result.png" width="360" alt="Result screen: deleted item count, processed size (logical), failure count, and total elapsed time" /> |
+| <img src="docs/assets/ui-deleting-en.png" width="360" alt="Deleting screen: progress bar, deleted item count, live speed, and elapsed time" /> | <img src="docs/assets/ui-result-en.png" width="360" alt="Result screen: deleted item count, processed size (logical), failure count, and total elapsed time" /> |
 | **Parallel delete**: phase, progress, speed, and processed size (logical) update live | **Result**: success, failure, and cancellation all have summaries and details |
 
 <sub>Screenshots are rendered from the real UI components with sample data.</sub>
@@ -55,15 +55,15 @@ Drop files or folders onto the **app window** or directly onto the **ZapDrop ico
 <details>
 <summary>Scanning view (read-only counting)</summary>
 
-<img src="docs/assets/ui-scanning.png" width="360" alt="Scanning screen: scanned item count, logical size, and read-only notice" />
+<img src="docs/assets/ui-scanning-en.png" width="360" alt="Scanning screen: scanned item count, logical size, and read-only notice" />
 
 </details>
 
 ## How it works
 
-![ZapDrop architecture sketch](docs/assets/architecture.png)
+![ZapDrop architecture sketch](docs/assets/architecture-en.png)
 
-> The sketch was drawn with Excalidraw: editable source in [`docs/assets/architecture.excalidraw`](docs/assets/architecture.excalidraw), vector version in [`docs/assets/architecture.svg`](docs/assets/architecture.svg).
+> The sketch was drawn with Excalidraw: editable source in [`docs/assets/architecture-en.excalidraw`](docs/assets/architecture-en.excalidraw), vector version in [`docs/assets/architecture-en.svg`](docs/assets/architecture-en.svg).
 
 Every deletion passes through six stages: **drop → validate and authorize → parallel scan → user confirmation → parallel delete → result summary**.
 
@@ -79,7 +79,8 @@ Every deletion passes through six stages: **drop → validate and authorize → 
 - `App.tsx`: View state machine (`idle → scanning → confirm → deleting → result`, plus `revoking` when cancelling or revoking), drop-batch accumulation, and keyboard shortcuts.
 - `services/zapdrop.ts`: Wraps `invoke` commands, Tauri event listeners, and the `Channel` progress stream.
 - `components/`: `DropzoneView`, `ScanningView`, `ConfirmView`, `DeletingView`, `ResultView`, `RevokingView`.
-- `utils/` and `types/ipc.ts`: Formatting and keyboard helpers, plus IPC types aligned with the Rust side.
+- `i18n/`: Zero-dependency, type-safe `zh-CN` / `en` dictionaries, system language detection, `localStorage` persistence, and live switching.
+- `utils/` and `types/ipc.ts`: Formatting, error-code localization, and keyboard helpers, plus IPC types aligned with the Rust side.
 
 **IPC**: The frontend calls `take_pending_paths`, `validate_paths`, `scan_targets`, `delete_targets`, `cancel_job`, `clear_grants`, and `show_main_window` via `invoke`; the backend streams scan/delete progress over `Channel` and notifies the frontend with `zapdrop://opened-paths` and `zapdrop://close-blocked` events.
 
@@ -97,6 +98,8 @@ Every deletion passes through six stages: **drop → validate and authorize → 
   Only paths explicitly dropped that still match their authorized `(dev, ino)` identity are processed. Closing the window is blocked during deletion; in other states, closing the window cancels a running scan and clears authorizations.
 - **Keyboard-friendly**
   On the confirmation screen, press `Enter` to confirm deletion, or `Escape` to cancel and revoke authorization; during scanning or deletion, press `Escape` to cancel the current job.
+- **Bilingual UI (Chinese / English, follows system language by default)**
+  UI copy, notices, and backend error reasons support both `zh-CN` and `en`, defaulting to the system language (`zh*` → Chinese, otherwise English). Click `中 / EN` in the top-right titlebar to switch instantly without losing the current batch state; manual choices persist in `localStorage`.
 
 ## Safety boundaries
 
@@ -143,6 +146,8 @@ ZapDrop bypasses the Trash, so blocking what must not be deleted is enforced in 
 | Processed size (logical) | 390,000 B | Not separately measured |
 | Failures / leftovers | 0 failures / `remaining=0` | `rm_remaining=False` |
 | Throughput (engine) | ~24,546 items/s | Not separately measured |
+
+Key output excerpt from `scripts/bench.sh`:
 
 ```text
 Generating 30000 files across 100 directories in each /tmp bench root...
@@ -193,9 +198,10 @@ pnpm build
 ├── src/                           # React + TypeScript frontend
 │   ├── App.tsx                    # View state machine, drop batches, IPC events, and shortcuts
 │   ├── components/                # Drop, scanning, confirm, deleting, result, revoke views
+│   ├── i18n/                      # Bilingual dictionaries (zh-CN / en) and locale context
 │   ├── services/zapdrop.ts        # Tauri invoke / event / Channel wrappers
 │   ├── types/ipc.ts               # IPC data structures shared with the backend
-│   ├── utils/                     # Formatting and keyboard helpers
+│   ├── utils/                     # Formatting, error localization, and keyboard helpers
 │   ├── styles/app.css             # UI styles
 │   └── __tests__/                 # Vitest frontend regression tests
 ├── src-tauri/                     # Tauri v2 + Rust backend

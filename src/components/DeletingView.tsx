@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import type { DeleteProgress } from "../types/ipc";
 import {
   formatBytes,
@@ -21,6 +22,7 @@ export function DeletingView({
   cancelling,
   onCancel,
 }: DeletingViewProps) {
+  const { locale, t } = useI18n();
   const phase = progress?.phase ?? "scanning";
   const deletedItems = progress?.deletedItems ?? 0;
   const totalItems =
@@ -36,16 +38,13 @@ export function DeletingView({
     : null;
 
   return (
-    <section className="view deleting-view" aria-label="正在永久删除">
+    <section className="view deleting-view" aria-label={t.deleting.ariaLabel}>
       <div className="scroll-panel">
         <div className="status-hero">
-          <div
-            className="spinner spinner-danger"
-            aria-hidden="true"
-          />
+          <div className="spinner spinner-danger" aria-hidden="true" />
           <div className="status-hero-text">
-            <h2 className="view-title">正在永久删除…</h2>
-            <p className="view-subtitle">{formatDeletePhase(phase)}</p>
+            <h2 className="view-title">{t.deleting.title}</h2>
+            <p className="view-subtitle">{formatDeletePhase(phase, locale)}</p>
           </div>
         </div>
 
@@ -53,8 +52,11 @@ export function DeletingView({
           <div className="progress-header">
             <span className="progress-label">
               {isDeterminate
-                ? `${formatCount(deletedItems)} / ${formatCount(totalItems)} 项`
-                : "正在准备并发删除队列…"}
+                ? t.deleting.progressItems(
+                    formatCount(deletedItems, locale),
+                    formatCount(totalItems, locale),
+                  )
+                : t.deleting.progressPreparing}
             </span>
             {percent !== null && (
               <span className="progress-percent">{percent}%</span>
@@ -63,7 +65,7 @@ export function DeletingView({
           <div
             className="progress-track"
             role="progressbar"
-            aria-label="删除进度"
+            aria-label={t.deleting.progressAriaLabel}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={percent ?? undefined}
@@ -77,45 +79,41 @@ export function DeletingView({
 
         <div className="metrics-grid">
           <div className="metric-card">
-            <span className="metric-label">已删除项数</span>
+            <span className="metric-label">{t.deleting.metricDeleted}</span>
             <strong className="metric-value">
-              {formatCount(deletedItems)}
+              {formatCount(deletedItems, locale)}
             </strong>
           </div>
           <div className="metric-card">
-            <span className="metric-label">已处理体积（逻辑）</span>
+            <span className="metric-label">{t.deleting.metricSize}</span>
             <strong className="metric-value">{formatBytes(freedBytes)}</strong>
           </div>
           <div className="metric-card">
-            <span className="metric-label">实时速度</span>
+            <span className="metric-label">{t.deleting.metricSpeed}</span>
             <strong className="metric-value">
-              {formatSpeed(filesPerSec)}
+              {formatSpeed(filesPerSec, locale)}
             </strong>
           </div>
           <div className="metric-card">
-            <span className="metric-label">已用时间</span>
+            <span className="metric-label">{t.deleting.metricElapsed}</span>
             <strong className="metric-value">
               {formatDuration(elapsedMs)}
             </strong>
           </div>
         </div>
 
-        <p className="logic-size-note">
-          体积按文件逻辑大小统计，硬链接或 APFS 克隆场景下可能与物理释放空间存在差异。
-        </p>
+        <p className="logic-size-note">{t.deleting.logicSizeNote}</p>
 
         {failedCount > 0 && (
           <div className="callout callout-warning live-failure-note">
             <WarningIcon className="callout-icon" />
-            <span>
-              已有 {formatCount(failedCount)} 项删除失败，其余项目将继续处理，结束后汇总失败明细。
-            </span>
+            <span>{t.deleting.liveFailureNote(failedCount)}</span>
           </div>
         )}
       </div>
 
       <footer className="view-footer">
-        <span className="footer-note">删除任务运行中，请勿强制退出</span>
+        <span className="footer-note">{t.deleting.footerNote}</span>
         <div className="footer-actions">
           <button
             type="button"
@@ -123,7 +121,7 @@ export function DeletingView({
             disabled={cancelling}
             onClick={onCancel}
           >
-            <span>{cancelling ? "正在取消…" : "取消任务"}</span>
+            <span>{cancelling ? t.deleting.cancelling : t.deleting.cancel}</span>
             {!cancelling && <kbd className="kbd">Esc</kbd>}
           </button>
         </div>

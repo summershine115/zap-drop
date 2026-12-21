@@ -7,6 +7,13 @@ import { ResultView } from "./components/ResultView";
 import { RevokingView } from "./components/RevokingView";
 import { ScanningView } from "./components/ScanningView";
 import {
+  I18nProvider,
+  useI18n,
+  type NoticeDescriptor,
+  type RevocationReasonKey,
+  type Translations,
+} from "./i18n";
+import {
   cancelJob,
   clearGrants,
   closeMainWindow,
@@ -30,14 +37,18 @@ import type {
   ScanProgress,
   ScanSummary,
 } from "./types/ipc";
-import { formatErrorMessage } from "./utils/format";
+import {
+  extractRawErrorMessage,
+  formatErrorMessage,
+  formatNoticeText,
+} from "./utils/format";
 import { isInteractiveFocusTarget } from "./utils/keyboard";
 
 type NoticeTone = "info" | "warning" | "danger";
 
 interface Notice {
   tone: NoticeTone;
-  text: string;
+  descriptor: NoticeDescriptor;
 }
 
 type ViewState =
@@ -73,15 +84,15 @@ type ViewState =
   | {
       phase: "revoking";
       batchId: number;
-      reason: string;
+      reasonKey: RevocationReasonKey;
     };
 
 interface RevocationState {
   batchId: number;
   status: "pending" | "failed";
-  errorMessage: string | null;
+  rawError: string | null;
   successNotice: Notice | null;
-  reason: string;
+  reasonKey: RevocationReasonKey;
 }
 
 interface StatusPillInfo {
@@ -129,28 +140,29 @@ function isAppendableState(
 function getStatusPill(
   view: ViewState,
   revocation: RevocationState | null,
+  statusLabels: Translations["titlebar"]["status"],
 ): StatusPillInfo | null {
   if (view.phase === "idle") {
     return null;
   }
   if (revocation?.status === "failed") {
-    return { label: "撤销失败", tone: "tone-danger" };
+    return { label: statusLabels.revokeFailed, tone: "tone-danger" };
   }
   if (revocation?.status === "pending" || view.phase === "revoking") {
-    return { label: "撤销中", tone: "tone-warning" };
+    return { label: statusLabels.revoking, tone: "tone-warning" };
   }
   switch (view.phase) {
     case "scanning":
-      return { label: "扫描中", tone: "tone-accent" };
+      return { label: statusLabels.scanning, tone: "tone-accent" };
     case "confirm":
       return view.summary.targets.length > 0
-        ? { label: "待确认", tone: "tone-warning" }
-        : { label: "已拦截", tone: "tone-danger" };
+        ? { label: statusLabels.confirm, tone: "tone-warning" }
+        : { label: statusLabels.blocked, tone: "tone-danger" };
     case "deleting":
-      return { label: "删除中", tone: "tone-danger" };
+      return { label: statusLabels.deleting, tone: "tone-danger" };
     case "result":
       if (view.summary.cancelled) {
-        return { label: "已取消", tone: "tone-warning" };
+        return { label: statusLabels.cancelled, tone: "tone-warning" };
       }
       if (
         view.summary.failedCount > 0 ||
@@ -158,13 +170,14 @@ function getStatusPill(
           ((view.summary.rejected?.length ?? 0) > 0 ||
             view.sourceRejected.length > 0))
       ) {
-        return { label: "部分失败", tone: "tone-warning" };
+        return { label: statusLabels.partialFailed, tone: "tone-warning" };
       }
-      return { label: "已完成", tone: "tone-success" };
+      return { label: statusLabels.completed, tone: "tone-success" };
   }
 }
 
-export function App() {
+function AppContent() {
+  const { locale, t, toggleLocale } = useI18n();
   const [view, setView] = useState<ViewState>({ phase: "idle" });
   const [revocation, setRevocation] = useState<RevocationState | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -205,33 +218,35 @@ export function App() {
       successNotice: Notice | null,
       options?: {
         switchToRevokingView?: boolean;
-        reason?: string;
+        reasonKey?: RevocationReasonKey;
       },
     ) => {
       const existing = revocationRef.current;
-      if (existing && existing.status === "pending" && existing.batchId === batchId) {
+      if (
+        existing &&
+        existing.status === "pending" &&
+        existing.batchId === batchId
+      ) {
         return;
       }
 
-      const reason =
-        options?.reason ??
-        existing?.reason ??
-        "正在通知后端撤销本次拖入授权，请稍候…";
+      const reasonKey: RevocationReasonKey =
+        options?.reasonKey ?? existing?.reasonKey ?? "default";
       const epoch = batchEpochRef.current;
 
       updateRevocation({
         batchId,
         status: "pending",
-        errorMessage: null,
+        rawError: null,
         successNotice,
-        reason,
+        reasonKey,
       });
 
       if (options?.switchToRevokingView) {
         updateView({
           phase: "revoking",
           batchId,
-          reason,
+          reasonKey,
         });
       }
 
@@ -248,13 +263,12 @@ export function App() {
           if (!mountedRef.current || epoch !== batchEpochRef.current) {
             return;
           }
-          const message = formatErrorMessage(error);
           updateRevocation({
             batchId,
             status: "failed",
-            errorMessage: message,
+            rawError: extractRawErrorMessage(error) || null,
             successNotice,
-            reason,
+            reasonKey,
           });
         });
     },
@@ -270,10 +284,10 @@ export function App() {
       if (batch.batchId === 0) {
         setNotice({
           tone: "warning",
-          text:
-            batch.paths.length > 0
-              ? `删除任务正在进行中，已忽略本次新拖入的 ${batch.paths.length} 个项目`
-              : "删除任务正在进行中，已忽略本次新拖入",
+          descriptor: {
+            kind: "dropIgnoredDuringDelete",
+            count: batch.paths.length,
+          },
         });
         return;
       }
@@ -308,11 +322,11 @@ export function App() {
           batch.batchId,
           {
             tone: "info",
-            text: "旧批次授权已撤销，请重新拖入需要删除的项目",
+            descriptor: { kind: "oldBatchRevoked" },
           },
           {
             switchToRevokingView: true,
-            reason: "检测到更新的累加批次，正在先撤销旧批次授权…",
+            reasonKey: "supersededBatch",
           },
         );
         return;
@@ -360,10 +374,10 @@ export function App() {
           if (summary.cancelled) {
             requestRevokeGrants(
               batch.batchId,
-              { tone: "info", text: "已取消扫描，未删除任何文件" },
+              { tone: "info", descriptor: { kind: "scanCancelled" } },
               {
                 switchToRevokingView: true,
-                reason: "扫描已取消，正在撤销本次拖入授权…",
+                reasonKey: "scanCancelled",
               },
             );
             return;
@@ -384,13 +398,18 @@ export function App() {
             return;
           }
           activeScanJobIdRef.current = null;
-          const message = formatErrorMessage(error);
           requestRevokeGrants(
             batch.batchId,
-            { tone: "danger", text: `扫描失败：${message}` },
+            {
+              tone: "danger",
+              descriptor: {
+                kind: "scanFailed",
+                rawError: extractRawErrorMessage(error),
+              },
+            },
             {
               switchToRevokingView: true,
-              reason: "扫描异常中止，正在撤销本次拖入授权…",
+              reasonKey: "scanFailed",
             },
           );
         });
@@ -488,13 +507,18 @@ export function App() {
           return;
         }
 
-        const message = formatErrorMessage(error);
         requestRevokeGrants(
           batchId,
-          { tone: "danger", text: `删除失败：${message}` },
+          {
+            tone: "danger",
+            descriptor: {
+              kind: "deleteFailed",
+              rawError: extractRawErrorMessage(error),
+            },
+          },
           {
             switchToRevokingView: true,
-            reason: "删除任务未能完成，正在撤销本次拖入授权…",
+            reasonKey: "deleteFailed",
           },
         );
       });
@@ -533,7 +557,7 @@ export function App() {
           );
           setNotice({
             tone: "warning",
-            text: "后端未匹配到运行中任务或任务即将结束",
+            descriptor: { kind: "cancelNotMatched" },
           });
         }
       })
@@ -552,7 +576,10 @@ export function App() {
         );
         setNotice({
           tone: "danger",
-          text: `取消任务失败：${formatErrorMessage(error)}`,
+          descriptor: {
+            kind: "cancelFailed",
+            rawError: extractRawErrorMessage(error),
+          },
         });
       });
   }, [updateView]);
@@ -583,7 +610,7 @@ export function App() {
       currentRevocation.successNotice,
       {
         switchToRevokingView: viewRef.current.phase === "revoking",
-        reason: currentRevocation.reason,
+        reasonKey: currentRevocation.reasonKey,
       },
     );
   }, [requestRevokeGrants]);
@@ -595,7 +622,10 @@ export function App() {
       }
       setNotice({
         tone: "danger",
-        text: `关闭窗口失败：${formatErrorMessage(error)}`,
+        descriptor: {
+          kind: "closeWindowFailed",
+          rawError: extractRawErrorMessage(error),
+        },
       });
     });
   }, []);
@@ -690,7 +720,10 @@ export function App() {
         if (!disposed) {
           setNotice({
             tone: "danger",
-            text: `初始化拖入监听失败：${formatErrorMessage(error)}`,
+            descriptor: {
+              kind: "initOpenedPathsFailed",
+              rawError: extractRawErrorMessage(error),
+            },
           });
         }
         return;
@@ -705,7 +738,10 @@ export function App() {
         if (!disposed) {
           setNotice({
             tone: "danger",
-            text: `读取冷启动拖入队列失败：${formatErrorMessage(error)}`,
+            descriptor: {
+              kind: "readPendingFailed",
+              rawError: extractRawErrorMessage(error),
+            },
           });
         }
       } finally {
@@ -736,7 +772,7 @@ export function App() {
           if (!disposed) {
             setNotice({
               tone: "warning",
-              text: "删除任务正在进行中，请先取消或等待完成后再关闭窗口",
+              descriptor: { kind: "closeBlockedDuringDelete" },
             });
           }
         });
@@ -858,7 +894,7 @@ export function App() {
     };
   }, [handleCancelActiveJob, handleCancelConfirm, handleConfirmDelete]);
 
-  const statusPill = getStatusPill(view, revocation);
+  const statusPill = getStatusPill(view, revocation, t.titlebar.status);
   const appendable = isAppendableState(view, revocation);
   const revocationStatus = revocation?.status ?? null;
 
@@ -871,14 +907,18 @@ export function App() {
   } | null = showRevocationAlert
     ? {
         tone: "danger",
-        text: `撤销授权失败：${revocation.errorMessage ?? "请重试撤销授权"}`,
+        text: t.notice.revocationFailed(
+          revocation.rawError
+            ? formatErrorMessage(revocation.rawError, locale)
+            : t.notice.revocationRetryFallback,
+        ),
         role: "alert",
         dismissible: false,
       }
     : notice
       ? {
           tone: notice.tone,
-          text: notice.text,
+          text: formatNoticeText(notice.descriptor, locale),
           role: notice.tone === "danger" ? "alert" : "status",
           dismissible: true,
         }
@@ -890,24 +930,18 @@ export function App() {
   if (isDragging && view.phase !== "idle") {
     if (view.phase === "deleting") {
       overlayBusy = true;
-      overlayTitle = "删除任务正在进行中";
-      overlaySubtitle = "当前无法追加或替换待删列表，请等待完成或先取消任务";
+      overlayTitle = t.overlay.deletingTitle;
+      overlaySubtitle = t.overlay.deletingSubtitle;
     } else if (revocation !== null) {
       overlayBusy = true;
-      overlayTitle = "请先完成旧批次授权撤销";
-      overlaySubtitle = "旧授权撤销确认前无法加入新目标，请等待或点击重试撤销后再重新拖入";
+      overlayTitle = t.overlay.revokingTitle;
+      overlaySubtitle = t.overlay.revokingSubtitle;
     } else if (appendable) {
-      overlayTitle =
-        draggedCount && draggedCount > 0
-          ? `松开鼠标以追加 ${draggedCount} 个项目`
-          : "松开鼠标以追加到待删列表";
-      overlaySubtitle = "将合并到当前待删列表并重新执行安全校验";
+      overlayTitle = t.overlay.appendTitle(draggedCount);
+      overlaySubtitle = t.overlay.appendSubtitle;
     } else {
-      overlayTitle =
-        draggedCount && draggedCount > 0
-          ? `松开鼠标以扫描 ${draggedCount} 个新项目`
-          : "松开鼠标以扫描新项目";
-      overlaySubtitle = "将开始新的待删列表并执行安全校验";
+      overlayTitle = t.overlay.newListTitle(draggedCount);
+      overlaySubtitle = t.overlay.newListSubtitle;
     }
   }
 
@@ -931,6 +965,29 @@ export function App() {
               {statusPill.label}
             </span>
           )}
+          <button
+            type="button"
+            className="lang-toggle"
+            aria-label={t.titlebar.switchLanguageLabel}
+            title={t.titlebar.switchLanguageTitle}
+            onClick={toggleLocale}
+          >
+            <span
+              lang="zh-CN"
+              className={locale === "zh-CN" ? "is-active" : undefined}
+            >
+              中
+            </span>
+            <span className="lang-toggle-sep" aria-hidden="true">
+              /
+            </span>
+            <span
+              lang="en"
+              className={locale === "en" ? "is-active" : undefined}
+            >
+              EN
+            </span>
+          </button>
         </div>
       </header>
 
@@ -945,7 +1002,7 @@ export function App() {
               <button
                 type="button"
                 className="notice-dismiss"
-                aria-label="关闭提示"
+                aria-label={t.notice.dismissLabel}
                 onClick={() => setNotice(null)}
               >
                 <CloseIcon className="notice-dismiss-icon" />
@@ -955,10 +1012,7 @@ export function App() {
         )}
 
         {view.phase === "idle" && (
-          <DropzoneView
-            isDragging={isDragging}
-            draggedCount={draggedCount}
-          />
+          <DropzoneView isDragging={isDragging} draggedCount={draggedCount} />
         )}
 
         {view.phase === "scanning" && (
@@ -1004,8 +1058,8 @@ export function App() {
         {view.phase === "revoking" && (
           <RevokingView
             status={revocation?.status ?? "pending"}
-            reason={revocation?.reason ?? view.reason}
-            errorMessage={revocation?.errorMessage ?? null}
+            reasonKey={revocation?.reasonKey ?? view.reasonKey}
+            rawError={revocation?.rawError ?? null}
             onRetryRevoke={handleRetryRevoke}
             onCloseWindow={handleCloseWindow}
           />
@@ -1029,6 +1083,14 @@ export function App() {
         </div>
       )}
     </div>
+  );
+}
+
+export function App() {
+  return (
+    <I18nProvider>
+      <AppContent />
+    </I18nProvider>
   );
 }
 

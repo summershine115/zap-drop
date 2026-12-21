@@ -1,8 +1,12 @@
+import { useI18n } from "../i18n";
 import type { ScanSummary, TargetKind } from "../types/ipc";
 import {
   formatBreakdown,
   formatBytes,
   formatCount,
+  formatItemErrorCode,
+  formatItemErrorMessage,
+  formatRejectedReason,
   formatRejectionCode,
   formatTargetKind,
 } from "../utils/format";
@@ -43,6 +47,7 @@ export function ConfirmView({
   onRetryRevoke,
   onCloseWindow,
 }: ConfirmViewProps) {
+  const { locale, t } = useI18n();
   const hasValidTargets = summary.targets.length > 0;
   const hasSymlinks =
     summary.totalSymlinks > 0 ||
@@ -53,21 +58,21 @@ export function ConfirmView({
 
   let subtitle: string;
   if (isRevoking) {
-    subtitle = "正在撤销本次拖入授权，请稍候…";
+    subtitle = t.confirm.subtitleRevoking;
   } else if (isRevokeFailed) {
-    subtitle = "撤销授权失败，请先点击下方「重试撤销授权」完成清理后再重新拖入";
+    subtitle = t.confirm.subtitleRevokeFailed;
   } else if (hasValidTargets) {
-    subtitle = "文件将绕过废纸篓直接删除且无法撤销；可继续拖入更多项目";
+    subtitle = t.confirm.subtitleValid;
   } else {
-    subtitle = "本次拖入的所有路径均未通过安全校验，无法执行删除";
+    subtitle = t.confirm.subtitleAllRejected;
   }
 
   return (
-    <section className="view confirm-view" aria-label="确认删除目标">
+    <section className="view confirm-view" aria-label={t.confirm.ariaLabel}>
       <div className="scroll-panel">
         <div className="view-heading">
           <h2 className="view-title">
-            {hasValidTargets ? "确认永久删除" : "无可删除目标"}
+            {hasValidTargets ? t.confirm.titleConfirm : t.confirm.titleEmpty}
           </h2>
           <p className="view-subtitle">{subtitle}</p>
         </div>
@@ -75,25 +80,26 @@ export function ConfirmView({
         {hasValidTargets && (
           <div className="metrics-grid">
             <div className="metric-card">
-              <span className="metric-label">待删项数</span>
+              <span className="metric-label">{t.confirm.metricItems}</span>
               <strong className="metric-value">
-                {formatCount(summary.totalItems)}
+                {formatCount(summary.totalItems, locale)}
               </strong>
               <span className="metric-sub">
                 {formatBreakdown(
                   summary.totalFiles,
                   summary.totalDirs,
                   summary.totalSymlinks,
+                  locale,
                 )}
               </span>
             </div>
             <div className="metric-card">
-              <span className="metric-label">逻辑体积（估算）</span>
+              <span className="metric-label">{t.confirm.metricSize}</span>
               <strong className="metric-value">
                 {formatBytes(summary.totalBytes)}
               </strong>
               <span className="metric-sub">
-                共 {formatCount(summary.targets.length)} 个顶层目标
+                {t.confirm.metricTopLevel(summary.targets.length)}
               </span>
             </div>
           </div>
@@ -102,18 +108,16 @@ export function ConfirmView({
         {hasValidTargets && hasSymlinks && (
           <div className="callout callout-info">
             <SymlinkIcon className="callout-icon" />
-            <span>
-              包含符号链接：ZapDrop 仅删除链接本身，绝不跟随删除目标文件或目录。
-            </span>
+            <span>{t.confirm.symlinkCallout}</span>
           </div>
         )}
 
         {hasValidTargets && (
           <div className="panel-section">
             <div className="section-header">
-              <span className="section-title">待删除目标</span>
+              <span className="section-title">{t.confirm.targetsTitle}</span>
               <span className="section-count">
-                {formatCount(summary.targets.length)} 项
+                {t.confirm.itemCount(summary.targets.length)}
               </span>
             </div>
             <ul className="item-list" role="list">
@@ -126,13 +130,10 @@ export function ConfirmView({
                     <div className="item-name-line">
                       <span className="item-name">{target.name}</span>
                       <span className={`kind-badge kind-${target.kind}`}>
-                        {formatTargetKind(target.kind)}
+                        {formatTargetKind(target.kind, locale)}
                       </span>
                     </div>
-                    <span
-                      className="item-path"
-                      title={target.normalizedPath}
-                    >
+                    <span className="item-path" title={target.normalizedPath}>
                       {target.normalizedPath}
                     </span>
                   </div>
@@ -147,10 +148,10 @@ export function ConfirmView({
             <div className="section-header">
               <span className="section-title is-warning">
                 <WarningIcon className="section-icon" />
-                已安全拦截或忽略
+                {t.confirm.rejectedTitle}
               </span>
               <span className="section-count">
-                {formatCount(summary.rejected.length)} 项
+                {t.confirm.itemCount(summary.rejected.length)}
               </span>
             </div>
             <ul className="item-list rejected-list" role="list">
@@ -168,10 +169,12 @@ export function ConfirmView({
                         {item.normalizedPath || item.originalPath}
                       </span>
                       <span className="code-badge">
-                        {formatRejectionCode(item.code)}
+                        {formatRejectionCode(item.code, locale)}
                       </span>
                     </div>
-                    <span className="item-reason">{item.reason}</span>
+                    <span className="item-reason">
+                      {formatRejectedReason(item, locale)}
+                    </span>
                   </div>
                 </li>
               ))}
@@ -182,7 +185,7 @@ export function ConfirmView({
         {summary.scanErrorCount > 0 && (
           <details className="details-card">
             <summary className="details-summary">
-              扫描期间遇到 {formatCount(summary.scanErrorCount)} 项读取异常
+              {t.confirm.scanErrorsSummary(summary.scanErrorCount)}
             </summary>
             <ul className="error-list" role="list">
               {summary.scanErrors.map((err, index) => (
@@ -191,7 +194,8 @@ export function ConfirmView({
                     {err.path}
                   </span>
                   <span className="item-reason">
-                    [{err.code}] {err.message}
+                    [{formatItemErrorCode(err.code, locale)}]{" "}
+                    {formatItemErrorMessage(err, locale)}
                   </span>
                 </li>
               ))}
@@ -208,7 +212,7 @@ export function ConfirmView({
               className="btn btn-secondary"
               onClick={onCloseWindow}
             >
-              关闭窗口
+              {t.confirm.closeWindow}
             </button>
             <div className="footer-actions">
               {hasValidTargets && (
@@ -219,7 +223,7 @@ export function ConfirmView({
                   aria-disabled="true"
                 >
                   <TrashIcon className="btn-icon" />
-                  <span>永久删除</span>
+                  <span>{t.confirm.deletePermanently}</span>
                 </button>
               )}
               <button
@@ -227,7 +231,7 @@ export function ConfirmView({
                 className="btn btn-primary"
                 onClick={onRetryRevoke}
               >
-                重试撤销授权
+                {t.confirm.retryRevoke}
               </button>
             </div>
           </>
@@ -239,7 +243,7 @@ export function ConfirmView({
               disabled={isRevocationActive}
               onClick={onCancel}
             >
-              <span>{isRevoking ? "正在撤销…" : "取消"}</span>
+              <span>{isRevoking ? t.confirm.revoking : t.confirm.cancel}</span>
               {!isRevocationActive && <kbd className="kbd">Esc</kbd>}
             </button>
             <div className="footer-actions">
@@ -250,7 +254,7 @@ export function ConfirmView({
                 onClick={onConfirmDelete}
               >
                 <TrashIcon className="btn-icon" />
-                <span>永久删除</span>
+                <span>{t.confirm.deletePermanently}</span>
                 {!isRevocationActive && (
                   <kbd className="kbd kbd-on-solid">Enter</kbd>
                 )}
@@ -264,7 +268,7 @@ export function ConfirmView({
               className="btn btn-secondary"
               onClick={onCloseWindow}
             >
-              关闭窗口
+              {t.confirm.closeWindow}
             </button>
             <div className="footer-actions">
               <button
@@ -273,7 +277,7 @@ export function ConfirmView({
                 disabled={isRevocationActive}
                 onClick={onCancel}
               >
-                {isRevoking ? "正在撤销…" : "返回拖放区"}
+                {isRevoking ? t.confirm.revoking : t.confirm.backToDropzone}
               </button>
             </div>
           </>

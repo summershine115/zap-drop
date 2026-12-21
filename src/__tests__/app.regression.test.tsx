@@ -203,6 +203,8 @@ function contrastRatio(hexA: string, hexB: string): number {
 
 describe("ZapDrop frontend regression suite", () => {
   beforeEach(() => {
+    window.localStorage.clear();
+    window.localStorage.setItem("zapdrop.locale", "zh-CN");
     (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__ = {};
     resetBootstrapStateForTests();
 
@@ -267,6 +269,7 @@ describe("ZapDrop frontend regression suite", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    window.localStorage.clear();
     delete (window as unknown as { __TAURI_INTERNALS__?: object })
       .__TAURI_INTERNALS__;
   });
@@ -489,6 +492,13 @@ describe("ZapDrop frontend regression suite", () => {
       expect(screen.getByRole("heading", { level: 1, name: "ZapDrop" })).toBeTruthy();
       expect(screen.queryByLabelText("隐藏窗口")).toBeNull();
       expect(container.querySelector(".status-pill")).toBeNull();
+
+      const langToggle = container.querySelector("button.lang-toggle");
+      expect(langToggle).not.toBeNull();
+      expect(langToggle?.hasAttribute("data-tauri-drag-region")).toBe(false);
+      expect(
+        langToggle?.querySelectorAll("[data-tauri-drag-region]").length ?? 0,
+      ).toBe(0);
 
       // Minimal DropzoneView with 96x96 well, folder+arrow icon, .scroll-panel, and drag highlight
       expect(container.querySelector(".dropzone-view .scroll-panel")).not.toBeNull();

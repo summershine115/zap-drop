@@ -1,9 +1,13 @@
+import { useI18n } from "../i18n";
 import type { DeleteSummary, RejectedTarget } from "../types/ipc";
 import {
   formatBreakdown,
   formatBytes,
   formatCount,
   formatDuration,
+  formatItemErrorCode,
+  formatItemErrorMessage,
+  formatRejectedReason,
   formatRejectionCode,
   formatSpeed,
 } from "../utils/format";
@@ -44,6 +48,7 @@ export function ResultView({
   onRetryRevoke,
   onCloseWindow,
 }: ResultViewProps) {
+  const { locale, t } = useI18n();
   const rejectedList = mergeRejected(summary.rejected, sourceRejected);
   const hasFailures = summary.failedCount > 0;
   const hasTruncatedFailures =
@@ -56,31 +61,34 @@ export function ResultView({
   let title: string;
   if (summary.cancelled) {
     heroTone = "tone-warning";
-    title = "删除已取消";
+    title = t.result.titleCancelled;
   } else if (hasFailures) {
     heroTone = summary.deletedItems > 0 ? "tone-warning" : "tone-danger";
-    title = summary.deletedItems > 0 ? "删除完成（部分失败）" : "删除失败";
+    title =
+      summary.deletedItems > 0
+        ? t.result.titlePartialFailed
+        : t.result.titleFailed;
   } else if (summary.deletedItems === 0 && rejectedList.length > 0) {
     heroTone = "tone-warning";
-    title = "未删除任何项目";
+    title = t.result.titleNoneDeleted;
   } else {
     heroTone = "tone-success";
-    title = "删除完成";
+    title = t.result.titleCompleted;
   }
 
   let subtitle: string;
   if (isRevoking) {
-    subtitle = "正在清理本次批次状态，请稍候…";
+    subtitle = t.result.subtitleRevoking;
   } else if (isRevokeFailed) {
-    subtitle = "撤销授权失败，请点击下方「重试撤销授权」后再继续操作";
+    subtitle = t.result.subtitleRevokeFailed;
   } else if (summary.cancelled) {
-    subtitle = "已中止后续删除；此前已删除的项目无法恢复";
+    subtitle = t.result.subtitleCancelled;
   } else if (hasFailures) {
-    subtitle = "其余项目已永久删除，以下列出未能删除的项目及原因";
+    subtitle = t.result.subtitleFailed;
   } else if (summary.deletedItems === 0 && rejectedList.length > 0) {
-    subtitle = "目标路径均被安全拦截或已失效，未执行实际删除";
+    subtitle = t.result.subtitleNoneDeleted;
   } else {
-    subtitle = "所选项目已绕过废纸篓永久删除";
+    subtitle = t.result.subtitleCompleted;
   }
 
   const avgSpeed =
@@ -92,7 +100,7 @@ export function ResultView({
         : 0;
 
   return (
-    <section className="view result-view" aria-label="删除结果摘要">
+    <section className="view result-view" aria-label={t.result.ariaLabel}>
       <div className="scroll-panel">
         <div className={`result-hero ${heroTone}`}>
           <div className="result-hero-icon-wrap" aria-hidden="true">
@@ -112,56 +120,57 @@ export function ResultView({
 
         <div className="metrics-grid">
           <div className="metric-card">
-            <span className="metric-label">已删除项数</span>
+            <span className="metric-label">{t.result.metricDeleted}</span>
             <strong className="metric-value">
-              {formatCount(summary.deletedItems)}
+              {formatCount(summary.deletedItems, locale)}
             </strong>
             <span className="metric-sub">
               {formatBreakdown(
                 summary.deletedFiles,
                 summary.deletedDirs,
                 summary.deletedSymlinks,
+                locale,
               )}
             </span>
           </div>
           <div className="metric-card">
-            <span className="metric-label">已处理体积（逻辑）</span>
+            <span className="metric-label">{t.result.metricSize}</span>
             <strong className="metric-value">
               {formatBytes(summary.freedBytes)}
             </strong>
           </div>
           <div className="metric-card">
-            <span className="metric-label">失败项数</span>
+            <span className="metric-label">{t.result.metricFailed}</span>
             <strong
               className={`metric-value${hasFailures ? " is-danger" : ""}`}
             >
-              {formatCount(summary.failedCount)}
+              {formatCount(summary.failedCount, locale)}
             </strong>
           </div>
           <div className="metric-card">
-            <span className="metric-label">总耗时</span>
+            <span className="metric-label">{t.result.metricElapsed}</span>
             <strong className="metric-value">
               {formatDuration(summary.elapsedMs)}
             </strong>
             {avgSpeed > 0 && (
-              <span className="metric-sub">均速 {formatSpeed(avgSpeed)}</span>
+              <span className="metric-sub">
+                {t.result.avgSpeed(formatSpeed(avgSpeed, locale))}
+              </span>
             )}
           </div>
         </div>
 
-        <p className="logic-size-note">
-          体积按文件逻辑大小统计，硬链接或 APFS 克隆场景下可能与物理释放空间存在差异。
-        </p>
+        <p className="logic-size-note">{t.result.logicSizeNote}</p>
 
         {rejectedList.length > 0 && (
           <div className="panel-section">
             <div className="section-header">
               <span className="section-title is-warning">
                 <WarningIcon className="section-icon" />
-                已拦截或未授权路径
+                {t.result.rejectedTitle}
               </span>
               <span className="section-count">
-                {formatCount(rejectedList.length)} 项
+                {t.result.itemCount(rejectedList.length)}
               </span>
             </div>
             <ul className="item-list rejected-list" role="list">
@@ -179,10 +188,12 @@ export function ResultView({
                         {item.normalizedPath || item.originalPath}
                       </span>
                       <span className="code-badge">
-                        {formatRejectionCode(item.code)}
+                        {formatRejectionCode(item.code, locale)}
                       </span>
                     </div>
-                    <span className="item-reason">{item.reason}</span>
+                    <span className="item-reason">
+                      {formatRejectedReason(item, locale)}
+                    </span>
                   </div>
                 </li>
               ))}
@@ -193,14 +204,20 @@ export function ResultView({
         {summary.failedItems.length > 0 && (
           <details className="details-card" open>
             <summary className="details-summary">
-              失败明细（展示 {formatCount(summary.failedItems.length)} /{" "}
-              {formatCount(summary.failedCount)} 项）
+              {t.result.failedDetailsSummary(
+                formatCount(summary.failedItems.length, locale),
+                formatCount(summary.failedCount, locale),
+              )}
             </summary>
             {hasTruncatedFailures && (
               <p className="truncation-note">
-                仅展示前 {formatCount(summary.failedItems.length)} 条失败记录，其余{" "}
-                {formatCount(summary.failedCount - summary.failedItems.length)}{" "}
-                条已折叠以保持响应流畅。
+                {t.result.truncationNote(
+                  formatCount(summary.failedItems.length, locale),
+                  formatCount(
+                    summary.failedCount - summary.failedItems.length,
+                    locale,
+                  ),
+                )}
               </p>
             )}
             <ul className="error-list" role="list">
@@ -210,7 +227,8 @@ export function ResultView({
                     {item.path}
                   </span>
                   <span className="item-reason">
-                    [{item.code}] {item.message}
+                    [{formatItemErrorCode(item.code, locale)}]{" "}
+                    {formatItemErrorMessage(item, locale)}
                   </span>
                 </li>
               ))}
@@ -225,7 +243,7 @@ export function ResultView({
           className="btn btn-secondary"
           onClick={onCloseWindow}
         >
-          关闭窗口
+          {t.result.closeWindow}
         </button>
         <div className="footer-actions">
           {isRevokeFailed ? (
@@ -234,7 +252,7 @@ export function ResultView({
               className="btn btn-primary"
               onClick={onRetryRevoke}
             >
-              重试撤销授权
+              {t.result.retryRevoke}
             </button>
           ) : (
             <button
@@ -243,7 +261,7 @@ export function ResultView({
               disabled={isRevoking}
               onClick={onContinue}
             >
-              {isRevoking ? "正在清理…" : "继续拖入"}
+              {isRevoking ? t.result.cleaningUp : t.result.continueDrop}
             </button>
           )}
         </div>
